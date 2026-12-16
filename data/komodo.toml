@@ -1,0 +1,18 @@
+# Google Pixel 9 Pro XL. Use the orientation and stream sizes reported
+# by the camera stack. Zoom labels are nominal; focus is not enabled.
+device = "komodo"
+max_zoom = 8.0
+
+[[lens]]
+role = "main"
+name = "Main"
+id = "/base/soc/usi@108c00c0/i2c@108c0000/camera@3d"
+zoom = 1.0
+autofocus = false
+
+[[lens]]
+role = "ultrawide"
+name = "Ultrawide"
+id = "/base/soc/usi@108900c0/i2c@10890000/camera@1a"
+zoom = 0.5
+autofocus = false
