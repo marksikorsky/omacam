@@ -699,7 +699,8 @@ impl Recorder {
         let inner = &self.inner;
         {
             let mut t = inner.timing.lock().unwrap();
-            t.end = t.last;
+            // Close the tap even if stop won the race with the first frame.
+            t.end = Some(t.last.unwrap_or(gst::ClockTime::ZERO));
         }
         let _ = inner.src.end_of_stream();
         // The audio source needs its own end of stream.
@@ -719,6 +720,11 @@ impl Recorder {
             None => result = Err(Error::Pipeline("the file wasn't finished in 10 s".into())),
         }
         inner.pipeline.set_state(gst::State::Null)?;
+        // EOS also succeeds when the queues dropped every frame. Keep a
+        // partial file for recovery, but never tag it or offer it as saved.
+        if result.is_ok() && inner.encoded.lock().unwrap().frames == 0 {
+            return Err(Error::Pipeline("no video frames reached the muxer".into()));
+        }
         if let (Ok(()), Some(l), "mp4") = (
             &result,
             inner.config.location,
@@ -1278,6 +1284,66 @@ mod tests {
         assert_eq!(output.frames, video.len() as u64);
         let fps = (video.len() - 1) as f64 / (video.last().unwrap() - video[0]);
         assert!((output.fps() - fps).abs() < 0.1);
+    }
+
+    #[test]
+    fn saving_requires_at_least_one_encoded_frame() {
+        init().unwrap();
+        let Some(codec) = best_codec() else {
+            eprintln!("skipped: no video encoder here");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omacam-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (submitted, keep_first) in [(0, false), (3, false), (3, true)] {
+            let path = next_path(&dir, "short", codec.extension());
+            let rec = Recorder::start(Config {
+                path: path.clone(),
+                codec,
+                input: input(320, 240),
+                out_width: 320,
+                out_height: 180,
+                fps: 30,
+                rotation: 0,
+                created: None,
+                location: None,
+                audio: Audio::None,
+            })
+            .unwrap();
+            let keep = std::sync::atomic::AtomicBool::new(keep_first);
+            let pad = rec.inner.crop.static_pad("src").unwrap();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if keep.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    gst::PadProbeReturn::Ok
+                } else {
+                    gst::PadProbeReturn::Drop
+                }
+            });
+            for _ in 0..submitted {
+                rec.push(vec![0u8; 320 * 240 * 4]).unwrap();
+                std::thread::sleep(Duration::from_millis(33));
+            }
+            assert_eq!(rec.frames() > 0, submitted > 0);
+            let inner = rec.inner.clone();
+            let result = rec.stop();
+            assert!(inner.timing.lock().unwrap().end.is_some());
+            assert_eq!(inner.encoded.lock().unwrap().frames, u64::from(keep_first));
+            if keep_first {
+                let saved = result.unwrap();
+                if codec.extension() == "mp4" {
+                    assert_eq!(read_back(&saved, false).0.len(), 1);
+                }
+            } else {
+                assert!(
+                    result.is_err(),
+                    "reported a saved file without video frames"
+                );
+            }
+            if path.exists() {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
