@@ -146,5 +146,12 @@ fn moving_crop_matches_explicit_packed_rows() {
         &[gst::MessageType::Error, gst::MessageType::Eos],
     );
     pipe.set_state(gst::State::Null).unwrap();
-    assert_eq!(msg.unwrap().type_(), gst::MessageType::Error);
+    // The filter itself says why, not only the source's generic flow error.
+    let msg = msg.unwrap();
+    let gst::MessageView::Error(err) = msg.view() else {
+        panic!("expected an error, got {msg:?}");
+    };
+    assert_eq!(msg.src(), Some(crop.upcast_ref::<gst::Object>()));
+    let debug = err.debug().unwrap_or_default();
+    assert!(debug.contains("leaves nothing"), "{debug}");
 }

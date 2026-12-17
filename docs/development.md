@@ -31,6 +31,11 @@ cargo test --locked -p omacam-record --features libyuv
 The libyuv headers and library must provide `ARGBToI420Matrix`,
 `kArgbH709Constants` and `kAbgrH709Constants`. The resulting binary needs
 libyuv at runtime. The package and cross-build keep the feature off.
+Without them the build stops with a message that says what is missing.
+`scripts/check.sh` clippies and tests the feature where pkg-config finds a
+`libyuv` that `crates/omacam-record/src/libyuv_probe.c` builds against, and
+says why it skipped it elsewhere (Ubuntu 24.04's libyuv-dev has no
+`libyuv.pc`, and its libyuv is too old).
 
 For x264 this replaces the separate RGB crop and conversion elements with
 an in-process filter. It reads the requested window of BGRx, RGBx, RGB or

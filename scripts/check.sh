@@ -35,4 +35,29 @@ echo "== clippy"
 cargo clippy "${all[@]}" --all-targets --locked -- -D warnings
 echo "== test"
 cargo test "${all[@]}" --locked
+echo "== libyuv feature"
+# The optional libyuv recorder filter (docs/development.md), where
+# pkg-config finds a libyuv that has what the filter uses: an older one
+# (without ARGBToI420Matrix) would only fail the build.
+yuv_skip=
+if ! pkg-config --exists libyuv 2>/dev/null; then
+    yuv_skip="pkg-config finds no libyuv"
+else
+    probe_dir=$(mktemp -d)
+    # shellcheck disable=SC2046 # the flags are separate words
+    if ! probe_log=$("${CC:-cc}" crates/omacam-record/src/libyuv_probe.c \
+        -o "$probe_dir/probe" $(pkg-config --cflags --libs libyuv) 2>&1); then
+        yuv_skip="libyuv $(pkg-config --modversion libyuv) from pkg-config lacks \
+ARGBToI420Matrix, kArgbH709Constants, kAbgrH709Constants, RAWToARGB, RGB24ToARGB \
+or I420Scale (crates/omacam-record/src/libyuv_probe.c didn't build):
+$probe_log"
+    fi
+    rm -rf "$probe_dir"
+fi
+if [ -z "$yuv_skip" ]; then
+    cargo clippy -p omacam-record --features libyuv --all-targets --locked -- -D warnings
+    cargo test -p omacam-record --features libyuv --locked
+else
+    echo "skipped: $yuv_skip"
+fi
 echo "CHECK PASS"

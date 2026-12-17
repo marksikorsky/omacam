@@ -79,6 +79,13 @@ static void set_property(GObject *obj, guint id, const GValue *value, GParamSpec
     GST_OBJECT_UNLOCK(self);
 }
 
+/* Post why on the bus, so the recorder can tell, and stop the stream. */
+#define FAIL(domain, code, debug) \
+    do { \
+        GST_ELEMENT_ERROR(self, domain, code, (NULL), debug); \
+        return GST_FLOW_ERROR; \
+    } while (0)
+
 static GstFlowReturn transform_frame(GstVideoFilter *filter, GstVideoFrame *in,
                                      GstVideoFrame *out)
 {
@@ -89,7 +96,9 @@ static GstFlowReturn transform_frame(GstVideoFilter *filter, GstVideoFrame *in,
     const guint iw = GST_VIDEO_FRAME_WIDTH(in), ih = GST_VIDEO_FRAME_HEIGHT(in);
     if (crop.left >= iw || crop.right >= iw - crop.left ||
         crop.top >= ih || crop.bottom >= ih - crop.top)
-        return GST_FLOW_ERROR;
+        FAIL(STREAM, FAILED, ("crop (left %u, right %u, top %u, bottom %u) leaves nothing "
+                              "of a %ux%u frame", crop.left, crop.right, crop.top,
+                              crop.bottom, iw, ih));
     const int w = iw - crop.left - crop.right, h = ih - crop.top - crop.bottom;
     const int ow = GST_VIDEO_FRAME_WIDTH(out), oh = GST_VIDEO_FRAME_HEIGHT(out);
     const gboolean resize = w != ow || h != oh;
@@ -113,7 +122,7 @@ static GstFlowReturn transform_frame(GstVideoFilter *filter, GstVideoFrame *in,
     if (size > self->capacity) {
         guint8 *buf = g_try_realloc(self->scratch, size);
         if (!buf)
-            return GST_FLOW_ERROR;
+            FAIL(CORE, FAILED, ("no memory for %" G_GSIZE_FORMAT " bytes of scratch", size));
         self->scratch = buf;
         self->capacity = size;
     }
@@ -122,14 +131,14 @@ static GstFlowReturn transform_frame(GstVideoFilter *filter, GstVideoFrame *in,
     int stride = GST_VIDEO_FRAME_PLANE_STRIDE(in, 0);
     const int bpp = packed24 ? 3 : 4;
     if (stride < (int)iw * bpp)
-        return GST_FLOW_ERROR;
+        FAIL(STREAM, FORMAT, ("row stride %d is less than %u pixels", stride, iw));
     rgb += (gsize)crop.top * stride + crop.left * bpp;
     if (packed24) {
         /* The matrix converter takes four-byte pixels. */
         int (*expand)(const uint8_t *, int, uint8_t *, int, int, int) =
             fmt == GST_VIDEO_FORMAT_RGB ? RAWToARGB : RGB24ToARGB;
         if (expand(rgb, stride, self->scratch, w * 4, w, h))
-            return GST_FLOW_ERROR;
+            FAIL(STREAM, FAILED, ("libyuv couldn't expand %dx%d 24-bit pixels", w, h));
         rgb = self->scratch;
         stride = w * 4;
     }
@@ -142,11 +151,11 @@ static GstFlowReturn transform_frame(GstVideoFilter *filter, GstVideoFrame *in,
                          resize ? tmp + pixels : u, resize ? cw : us,
                          resize ? tmp + pixels + chroma : v, resize ? cw : vs,
                          matrix, w, h))
-        return GST_FLOW_ERROR;
+        FAIL(STREAM, FAILED, ("libyuv couldn't convert %dx%d to I420", w, h));
     if (resize && I420Scale(tmp, w, tmp + pixels, cw,
                            tmp + pixels + chroma, cw, w, h,
                            y, ys, u, us, v, vs, ow, oh, kFilterBox))
-        return GST_FLOW_ERROR;
+        FAIL(STREAM, FAILED, ("libyuv couldn't scale %dx%d to %dx%d", w, h, ow, oh));
     return GST_FLOW_OK;
 }
 
