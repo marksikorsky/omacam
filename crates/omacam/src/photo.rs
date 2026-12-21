@@ -282,6 +282,21 @@ const TUNING_DIRS: [&str; 2] = [
     "/usr/share/libcamera/ipa/simple",
 ];
 
+/// The tuning files libcamera's simple pipeline tries for a camera, in
+/// order (Omamobile's patch 0060): the model and the last two components
+/// of the camera's id, its bus and address, then the model alone.
+fn tuning_names(model: &str, id: &str) -> Vec<String> {
+    let parts: Vec<&str> = id.rsplit('/').take(2).collect();
+    let mut names = Vec::new();
+    if let [leaf, bus] = parts[..] {
+        if !bus.is_empty() {
+            names.push(format!("{model}-{bus}-{leaf}.yaml"));
+        }
+    }
+    names.push(format!("{model}.yaml"));
+    names
+}
+
 /// The ISP's finish for a raw burst, from a frame's metadata and the
 /// sensor's tuning file (the look and the detail base values).
 fn raw_finish(
@@ -294,9 +309,11 @@ fn raw_finish(
         .sensor_model
         .as_deref()
         .and_then(|m| {
-            TUNING_DIRS
-                .iter()
-                .find_map(|d| std::fs::read_to_string(format!("{d}/{m}.yaml")).ok())
+            tuning_names(m, &p.lens.id).into_iter().find_map(|name| {
+                TUNING_DIRS
+                    .iter()
+                    .find_map(|d| std::fs::read_to_string(format!("{d}/{name}")).ok())
+            })
         })
         .map(|t| Tuning::parse(&t))
         .unwrap_or_else(|| {
@@ -518,6 +535,15 @@ fn picture_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuning_names_try_the_camera_first() {
+        assert_eq!(
+            tuning_names("imx858", "/base/soc/usi@108800c0/i2c@10880000/camera@33"),
+            ["imx858-i2c@10880000-camera@33.yaml", "imx858.yaml"]
+        );
+        assert_eq!(tuning_names("imx858", "usb-cam"), ["imx858.yaml"]);
+    }
 
     #[test]
     fn crop_width_keeps_the_left_columns() {
