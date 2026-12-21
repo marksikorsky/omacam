@@ -1051,6 +1051,24 @@ impl Controller {
                     target.controls.color_gains = controls.color_gains;
                     target.controls.lens_position = controls.lens_position;
                     target.controls.af_continuous = false;
+                    let lens = self.table.get(target.lens);
+                    if lens.zoom_still_quad_bayer && self.zoom_still(target.lens).is_some() {
+                        // The ISP's statistics of a quad-Bayer frame are a
+                        // gray picture's: hold the preview's exposure, gain
+                        // and color by hand.
+                        let mut settings = target.controls.settings.unwrap_or_default();
+                        if let Some(t) = controls.exposure_us {
+                            settings.shutter = Setting::Manual(t);
+                        }
+                        if let Some(g) = controls.analog_gain {
+                            settings.gain = Setting::Manual(g);
+                        }
+                        if let Some(gains) = controls.color_gains {
+                            settings.white_balance = Setting::Manual(Awb::Gains(gains));
+                        }
+                        target.controls.settings = Some(settings);
+                        self.capture.hold_still();
+                    }
                     self.request(Some(target), now, out);
                 }
             }
@@ -2200,6 +2218,38 @@ preview = [2016, 1512]
             stream.fallbacks,
             vec![Size::new(4080, 3072), Size::new(2016, 1136)]
         );
+    }
+
+    #[test]
+    fn a_quad_bayer_still_holds_the_preview_exposure_and_keeps_its_first_match() {
+        let now = Instant::now();
+        let mut c = Controller::new(&zoom_still_spec(), &cameras(), Options::default());
+        open(&mut c, now);
+        c.set_zoom(2.0, ZoomSource::Preset, now);
+        let out = c.shutter(now);
+        let (gs, _, _) = start_of(&out);
+        match commands(&out)[0] {
+            Command::Start { controls, .. } => {
+                let s = controls.settings.as_ref().unwrap();
+                assert_eq!(s.shutter, Setting::Manual(10_000));
+                assert_eq!(s.gain, Setting::Manual(1.0));
+            }
+            other => panic!("{other:?}"),
+        }
+        c.on_event(started(gs, "main"), now);
+        // No AE state and no wait: the first frame past the discards that
+        // shows the held exposure is the picture.
+        let mut kept = None;
+        for i in 0..=capture::MIN_DISCARD {
+            let out = c.on_event(
+                frame(gs, "main", 10_000),
+                now + Duration::from_millis(50 * i as u64),
+            );
+            if out.iter().any(|o| matches!(o, Output::Picture(_))) {
+                kept = Some(i);
+            }
+        }
+        assert_eq!(kept, Some(capture::MIN_DISCARD));
     }
 
     #[test]
