@@ -2396,7 +2396,9 @@ impl App {
             return;
         };
         let camera = self.rec_tap.lock().unwrap().take().map(|l| l.camera);
-        self.with_controller(|c| c.set_recording(false));
+        if let Some(out) = self.with_controller(|c| c.recording_stopped(Instant::now())) {
+            self.apply(out);
+        }
         self.rec_label.set_visible(false);
         // The last frame becomes the gallery button's picture.
         if let Some(tex) = self.viewfinder.texture() {

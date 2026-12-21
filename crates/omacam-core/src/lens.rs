@@ -55,6 +55,13 @@ pub struct Lens {
     /// (quad Bayer): the software ISP can't debayer it, so the photo is
     /// taken from the raw frame and remosaiced (`zoom_still_quad_bayer`).
     pub zoom_still_quad_bayer: bool,
+    /// A larger preview mode for a zoomed view (`zoom_preview` in the
+    /// table): a binned preview cropped 2x or 3x shows few real pixels
+    /// stretched over the screen. Streams at or past `zoom_preview_from`
+    /// times this lens's own field of view, at a lower frame rate.
+    pub zoom_preview: Option<Size>,
+    /// This lens's zoom (1 = its whole view) from which `zoom_preview` is used.
+    pub zoom_preview_from: f64,
     /// Table says it focuses, and the camera has autofocus.
     pub autofocus: bool,
     pub af_windows: bool,
@@ -163,6 +170,8 @@ struct LensEntry {
     zoom_still_from: Option<f64>,
     #[serde(default)]
     zoom_still_quad_bayer: bool,
+    zoom_preview: Option<[u32; 2]>,
+    zoom_preview_from: Option<f64>,
     #[serde(default)]
     autofocus: bool,
     #[serde(default)]
@@ -214,6 +223,9 @@ pub const DEFAULT_BASE_ISO: f64 = 50.0;
 /// doesn't say: past 1.5 a crop of the binned still has under half its
 /// pixels, and the unbinned mode's crop has more.
 pub const DEFAULT_ZOOM_STILL_FROM: f64 = 1.5;
+/// A lens's own zoom from which its `zoom_preview` is used when the table
+/// doesn't say: the same point as the zoomed still.
+pub const DEFAULT_ZOOM_PREVIEW_FROM: f64 = DEFAULT_ZOOM_STILL_FROM;
 /// Highest digital zoom of the front camera.
 pub const FRONT_MAX_ZOOM: f64 = 4.0;
 
@@ -246,6 +258,14 @@ impl TableSpec {
             {
                 return Err(TableError::Invalid(format!(
                     "{}: zoom_still_from must be >= 1",
+                    e.id
+                )));
+            }
+            if e.zoom_preview_from
+                .is_some_and(|z| !(z.is_finite() && z >= 1.0))
+            {
+                return Err(TableError::Invalid(format!(
+                    "{}: zoom_preview_from must be >= 1",
                     e.id
                 )));
             }
@@ -326,6 +346,8 @@ impl TableSpec {
                     zoom_still: e.zoom_still.map(|[w, h]| Size::new(w, h)),
                     zoom_still_from: e.zoom_still_from.unwrap_or(DEFAULT_ZOOM_STILL_FROM),
                     zoom_still_quad_bayer: e.zoom_still_quad_bayer,
+                    zoom_preview: e.zoom_preview.map(|[w, h]| Size::new(w, h)),
+                    zoom_preview_from: e.zoom_preview_from.unwrap_or(DEFAULT_ZOOM_PREVIEW_FROM),
                     autofocus: e.autofocus && cam.autofocus,
                     af_windows: cam.af_windows,
                     crop_maximum: cam.crop_maximum,
@@ -369,6 +391,8 @@ impl TableSpec {
                 zoom_still: None,
                 zoom_still_from: DEFAULT_ZOOM_STILL_FROM,
                 zoom_still_quad_bayer: false,
+                zoom_preview: None,
+                zoom_preview_from: DEFAULT_ZOOM_PREVIEW_FROM,
                 autofocus: cam.autofocus,
                 af_windows: cam.af_windows,
                 crop_maximum: cam.crop_maximum,

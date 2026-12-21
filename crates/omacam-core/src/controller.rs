@@ -481,6 +481,9 @@ impl Controller {
         let lens = self.table.get(lens_idx);
         let mut target = Target::new(lens_idx, purpose);
         target.camera = lens.id.clone();
+        if purpose == Purpose::Preview {
+            target.size = self.zoomed_preview_mode(lens_idx).or(lens.preview);
+        }
         let settings = self.exposure.effective(&lens.caps);
         target.controls.af_continuous = lens.autofocus && settings.lens.is_auto();
         target.controls.settings = Some(settings);
@@ -527,6 +530,33 @@ impl Controller {
         (zoom / lens.zoom >= lens.zoom_still_from - 1e-9).then_some(size)
     }
 
+    /// The zoom now asks the streaming lens for another preview mode.
+    fn preview_mode_changes(&self) -> bool {
+        let Some(wanted) = self.switch.wanted() else {
+            return false;
+        };
+        wanted.purpose == Purpose::Preview
+            && self
+                .target(Purpose::Preview)
+                .is_some_and(|t| t.camera == wanted.camera && t.size != wanted.size)
+    }
+
+    /// The lens's `zoom_preview` if the current zoom asks for it.
+    fn zoomed_preview_mode(&self, lens_idx: usize) -> Option<Size> {
+        let lens = self.table.get(lens_idx);
+        let size = lens.zoom_preview?;
+        // A recording keeps the stream it started with: no restart.
+        if self.recording {
+            return self
+                .switch
+                .wanted()
+                .filter(|w| w.camera == lens.id && w.purpose == Purpose::Preview)
+                .and_then(|w| w.size);
+        }
+        let zoom = self.side()?.planner.zoom();
+        (zoom / lens.zoom >= lens.zoom_preview_from - 1e-9).then_some(size)
+    }
+
     fn command(&self, action: Action) -> Command {
         match action {
             Action::Start { generation, target } => {
@@ -534,7 +564,7 @@ impl Controller {
                 let stream = match target.purpose {
                     Purpose::Preview => StreamRequest {
                         purpose: Purpose::Preview,
-                        size: lens.preview,
+                        size: target.size.or(lens.preview),
                         buffers: self.opts.preview_buffers,
                         fallbacks: Vec::new(),
                         raw: false,
@@ -630,7 +660,8 @@ impl Controller {
         let changed = self
             .side_mut()
             .and_then(|s| s.planner.set(zoom, source, now));
-        if changed.is_some() {
+        // A pinch changes the preview mode once it ends, not on the way.
+        if changed.is_some() || (source == ZoomSource::Preset && self.preview_mode_changes()) {
             self.request_preview(now, &mut out);
         }
         out
@@ -640,7 +671,7 @@ impl Controller {
     pub fn zoom_released(&mut self, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         let changed = self.side_mut().and_then(|s| s.planner.release(now));
-        if changed.is_some() {
+        if changed.is_some() || self.preview_mode_changes() {
             self.request_preview(now, &mut out);
         }
         out
@@ -744,6 +775,15 @@ impl Controller {
     /// and photos wait.
     pub fn set_recording(&mut self, on: bool) {
         self.recording = on && self.mode == Mode::Video;
+    }
+
+    /// The recording ended: the stream the zoom now asks for (a zoomed
+    /// preview mode the recording held off, or back from one).
+    pub fn recording_stopped(&mut self, now: Instant) -> Vec<Output> {
+        let mut out = Vec::new();
+        self.recording = false;
+        self.request_preview(now, &mut out);
+        out
     }
 
     /// The lens streaming the preview, with its stream generation.
@@ -2204,6 +2244,59 @@ preview = [2016, 1512]
             Command::Start { stream, .. } => stream.clone(),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn preview_size(out: &[Output]) -> (u64, Option<Size>) {
+        match commands(out).as_slice() {
+            [Command::Start {
+                generation, stream, ..
+            }] if stream.purpose == Purpose::Preview => (*generation, stream.size),
+            other => panic!("expected one preview start, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_zoomed_view_streams_the_larger_preview_mode() {
+        let now = Instant::now();
+        let spec = TableSpec::parse(
+            r#"
+max_zoom = 15.0
+[[lens]]
+role = "main"
+id = "main"
+zoom = 1.0
+preview = [2032, 1536]
+zoom_preview = [4080, 3072]
+[[lens]]
+role = "tele"
+id = "tele"
+zoom = 4.78
+preview = [2016, 1512]
+"#,
+        )
+        .unwrap();
+        let mut c = Controller::new(&spec, &cameras(), Options::default());
+        open(&mut c, now);
+        // Under 1.5x the binned preview keeps streaming.
+        assert!(commands(&c.set_zoom(1.4, ZoomSource::Preset, now)).is_empty());
+        let (g, size) = preview_size(&c.set_zoom(2.0, ZoomSource::Preset, now));
+        assert_eq!(size, Some(Size::new(4080, 3072)));
+        c.on_event(started(g, "main"), now);
+        c.on_event(frame(g, "main", 10_000), now);
+        // Within the zoomed range: the same stream.
+        assert!(commands(&c.set_zoom(3.0, ZoomSource::Preset, now)).is_empty());
+        // Recording keeps the stream it started with.
+        c.set_mode(Mode::Video);
+        c.set_recording(true);
+        assert!(commands(&c.set_zoom(1.0, ZoomSource::Preset, now)).is_empty());
+        let (g, size) = preview_size(&c.recording_stopped(now));
+        assert_eq!(size, Some(Size::new(2032, 1536)));
+        c.on_event(started(g, "main"), now);
+        c.on_event(frame(g, "main", 10_000), now);
+        // A pinch past 1.5x switches once it ends.
+        assert!(commands(&c.set_zoom(2.5, ZoomSource::Gesture, now)).is_empty());
+        let (_, size) = preview_size(&c.zoom_released(now));
+        assert_eq!(size, Some(Size::new(4080, 3072)));
     }
 
     #[test]

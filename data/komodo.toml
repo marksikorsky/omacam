@@ -29,6 +29,9 @@ autofocus = true
 # quad Bayer: 2x and past are cropped from it.
 zoom_still = [8160, 6144]
 zoom_still_quad_bayer = true
+# The binned preview runs at 30 fps; from 1.5x the 12 MP mode (about
+# 19 fps), so a 2x or 3x view isn't a few real pixels stretched.
+zoom_preview = [4072, 3072]
 
 [[lens]]
 role = "ultrawide"
