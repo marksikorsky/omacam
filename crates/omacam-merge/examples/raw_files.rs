@@ -43,12 +43,7 @@ fn params(tuning: &str, awb_r: f32, awb_b: f32, gain: f32) -> IspParams {
         contrast_exp: contrast_exp(1.2),
         look: t.look,
         detail: Detail::for_gain(t.detail, 1.0, gain),
-        shading: t.shading.map(|(k1, k2)| isp::Shading {
-            k1,
-            k2,
-            origin: (0, 0),
-            frame: (W, H),
-        }),
+        shading: t.shading.map(|s| s.at((0, 0), (W, H))),
     }
 }
 

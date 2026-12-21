@@ -101,6 +101,11 @@ pub struct IspParams {
 pub struct Shading {
     pub k1: [f32; 3],
     pub k2: [f32; 3],
+    /// Red's and blue's further gain over the frame, 1 + c . (x, y, x^2,
+    /// y^2, xy, x^2 y^2, x^4, y^4) with x and y from its center in
+    /// fractions of its size (LensShading's colourR and colourB).
+    pub color_r: [f32; 8],
+    pub color_b: [f32; 8],
     /// Where the picture's top-left pixel sits in the whole frame, and the
     /// whole frame's size: a window of a frame is corrected as its place
     /// in the frame is.
@@ -116,7 +121,37 @@ impl Shading {
         let px = (self.origin.0 + x) as f32 + 0.5 - fw / 2.0;
         let py = (self.origin.1 + y) as f32 + 0.5 - fh / 2.0;
         let r2 = (px * px + py * py) / diagonal2;
-        std::array::from_fn(|c| 1.0 + r2 * (self.k1[c] + r2 * self.k2[c]))
+        let mut g: [f32; 3] = std::array::from_fn(|c| 1.0 + r2 * (self.k1[c] + r2 * self.k2[c]));
+        let (x, y) = (px / fw, py / fh);
+        let (x2, y2) = (x * x, y * y);
+        let basis = [x, y, x2, y2, x * y, x2 * y2, x2 * x2, y2 * y2];
+        let dot = |c: &[f32; 8]| c.iter().zip(&basis).map(|(a, b)| a * b).sum::<f32>();
+        g[0] *= 1.0 + dot(&self.color_r);
+        g[2] *= 1.0 + dot(&self.color_b);
+        g
+    }
+}
+
+/// LensShading as the tuning file gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct TuningShading {
+    pub k1: [f32; 3],
+    pub k2: [f32; 3],
+    pub color_r: [f32; 8],
+    pub color_b: [f32; 8],
+}
+
+impl TuningShading {
+    /// For a picture at `origin` of a `frame`.
+    pub fn at(&self, origin: (usize, usize), frame: (usize, usize)) -> Shading {
+        Shading {
+            k1: self.k1,
+            k2: self.k2,
+            color_r: self.color_r,
+            color_b: self.color_b,
+            origin,
+            frame,
+        }
     }
 }
 
@@ -127,8 +162,9 @@ impl Shading {
 pub struct Tuning {
     pub look: Look,
     pub detail: Detail,
-    /// LensShading's k1 and k2 (red, green, blue), if it has them.
-    pub shading: Option<([f32; 3], [f32; 3])>,
+    /// LensShading's k1, k2 (red, green, blue), colourR and colourB, if
+    /// it has them (the color terms zero where it has none).
+    pub shading: Option<TuningShading>,
 }
 
 impl Tuning {
@@ -184,12 +220,16 @@ impl Tuning {
                 ("Detail", "denoise") => t.detail.denoise = one.unwrap_or(0.0),
                 ("Detail", "chromaDenoise") => t.detail.chroma_denoise = one.unwrap_or(0.0),
                 ("LensShading", "k1") if nums.len() == 3 => {
-                    let k2 = t.shading.map_or([0.0; 3], |s| s.1);
-                    t.shading = Some(([nums[0], nums[1], nums[2]], k2));
+                    t.shading.get_or_insert_default().k1 = [nums[0], nums[1], nums[2]];
                 }
                 ("LensShading", "k2") if nums.len() == 3 => {
-                    let k1 = t.shading.map_or([0.0; 3], |s| s.0);
-                    t.shading = Some((k1, [nums[0], nums[1], nums[2]]));
+                    t.shading.get_or_insert_default().k2 = [nums[0], nums[1], nums[2]];
+                }
+                ("LensShading", "colourR") if nums.len() == 8 => {
+                    t.shading.get_or_insert_default().color_r = std::array::from_fn(|i| nums[i]);
+                }
+                ("LensShading", "colourB") if nums.len() == 8 => {
+                    t.shading.get_or_insert_default().color_b = std::array::from_fn(|i| nums[i]);
                 }
                 _ => {}
             }
@@ -594,14 +634,10 @@ mod tests {
     #[test]
     fn lens_shading_comes_from_the_tuning_file_and_grows_to_the_corners() {
         let yaml = "algorithms:\n  - LensShading:\n      k1: [ 1.9508, 1.9626, 1.9289 ]\n      k2: [ -0.3846, -0.3776, -0.3400 ]\n  - Awb:\n";
-        let (k1, k2) = Tuning::parse(yaml).shading.unwrap();
+        let t = Tuning::parse(yaml).shading.unwrap();
+        let (k1, k2) = (t.k1, t.k2);
         assert_eq!((k1[1], k2[2]), (1.9626, -0.34));
-        let s = Shading {
-            k1,
-            k2,
-            origin: (0, 0),
-            frame: (400, 300),
-        };
+        let s = t.at((0, 0), (400, 300));
         // The center is left alone; a corner (r = 1) gets 1 + k1 + k2.
         let c = s.gains(199, 149);
         assert!(c.iter().all(|g| (g - 1.0).abs() < 1e-3), "{c:?}");
@@ -616,6 +652,21 @@ mod tests {
             ..s
         };
         assert_eq!(w.gains(0, 0), s.gains(200, 150));
+    }
+
+    #[test]
+    fn color_shading_moves_red_and_blue_only() {
+        let yaml = "  - LensShading:\n      k1: [ 0, 0, 0 ]\n      colourR: [ 0, 0, 0.4, 0, 0, 0, 0, 0 ]\n      colourB: [ 0, 0, 0, -0.4, 0, 0, 0, 0 ]\n";
+        let s = Tuning::parse(yaml).shading.unwrap().at((0, 0), (400, 300));
+        // At the middle of the left edge x = -0.5: red 1 + 0.4 / 4.
+        let g = s.gains(0, 150);
+        assert!(
+            (g[0] - 1.1).abs() < 0.01 && (g[1] - 1.0).abs() < 1e-6,
+            "{g:?}"
+        );
+        // At the top, y = -0.5: blue 1 - 0.4 / 4.
+        let g = s.gains(200, 0);
+        assert!((g[2] - 0.9).abs() < 0.01, "{g:?}");
     }
 
     #[test]

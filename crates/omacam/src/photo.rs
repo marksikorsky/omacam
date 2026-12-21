@@ -288,7 +288,7 @@ fn raw_finish(
     p: &omacam_core::controller::Picture,
     raw: &omacam_core::backend::RawFrame,
 ) -> omacam_merge::IspParams {
-    use omacam_merge::isp::{contrast_exp, with_saturation, Detail, IspParams, Shading, Tuning};
+    use omacam_merge::isp::{contrast_exp, with_saturation, Detail, IspParams, Tuning};
     let isp = &raw.isp;
     let tuning = isp
         .sensor_model
@@ -323,12 +323,9 @@ fn raw_finish(
         detail: Detail::for_gain(tuning.detail, isp.sharpness.unwrap_or(1.0), gain),
         // The raw frames are whole frames (a quad-Bayer still's window
         // sets its own place).
-        shading: tuning.shading.map(|(k1, k2)| Shading {
-            k1,
-            k2,
-            origin: (0, 0),
-            frame: (raw.size.width as usize, raw.size.height as usize),
-        }),
+        shading: tuning
+            .shading
+            .map(|s| s.at((0, 0), (raw.size.width as usize, raw.size.height as usize))),
     }
 }
 
