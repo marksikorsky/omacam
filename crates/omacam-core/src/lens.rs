@@ -43,6 +43,14 @@ pub struct Lens {
     pub focal_length_mm: Option<f64>,
     pub preview: Option<Size>,
     pub still: Option<Size>,
+    /// A larger still mode for zoomed photos (`zoom_still` in the table):
+    /// a sensor that bins its whole-picture still (the main camera's 12 MP
+    /// out of 50) gives a crop more real pixels from its unbinned mode.
+    /// Used for a single photo at or past `zoom_still_from` times this
+    /// lens's own field of view; bursts keep the binned still.
+    pub zoom_still: Option<Size>,
+    /// This lens's zoom (1 = its whole view) from which `zoom_still` is used.
+    pub zoom_still_from: f64,
     /// Table says it focuses, and the camera has autofocus.
     pub autofocus: bool,
     pub af_windows: bool,
@@ -147,6 +155,8 @@ struct LensEntry {
     base_iso: Option<f64>,
     preview: Option<[u32; 2]>,
     still: Option<[u32; 2]>,
+    zoom_still: Option<[u32; 2]>,
+    zoom_still_from: Option<f64>,
     #[serde(default)]
     autofocus: bool,
     #[serde(default)]
@@ -194,6 +204,10 @@ pub const DEFAULT_MAX_ZOOM: f64 = 8.0;
 /// ISO at gain 1 when the table doesn't say: phone sensors are about
 /// 50 at their base gain.
 pub const DEFAULT_BASE_ISO: f64 = 50.0;
+/// A lens's own zoom from which its `zoom_still` is used when the table
+/// doesn't say: past 1.5 a crop of the binned still has under half its
+/// pixels, and the unbinned mode's crop has more.
+pub const DEFAULT_ZOOM_STILL_FROM: f64 = 1.5;
 /// Highest digital zoom of the front camera.
 pub const FRONT_MAX_ZOOM: f64 = 4.0;
 
@@ -218,6 +232,14 @@ impl TableSpec {
             if !unit(e.axis, -1.0) || e.axis.is_some_and(|[a, b]| a < 0.0 || b < 0.0) {
                 return Err(TableError::Invalid(format!(
                     "{}: axis must be in [0, 1]",
+                    e.id
+                )));
+            }
+            if e.zoom_still_from
+                .is_some_and(|z| !(z.is_finite() && z >= 1.0))
+            {
+                return Err(TableError::Invalid(format!(
+                    "{}: zoom_still_from must be >= 1",
                     e.id
                 )));
             }
@@ -295,6 +317,8 @@ impl TableSpec {
                     focal_length_mm: e.focal_length_mm,
                     preview: e.preview.map(|[w, h]| Size::new(w, h)),
                     still: e.still.map(|[w, h]| Size::new(w, h)),
+                    zoom_still: e.zoom_still.map(|[w, h]| Size::new(w, h)),
+                    zoom_still_from: e.zoom_still_from.unwrap_or(DEFAULT_ZOOM_STILL_FROM),
                     autofocus: e.autofocus && cam.autofocus,
                     af_windows: cam.af_windows,
                     crop_maximum: cam.crop_maximum,
@@ -335,6 +359,8 @@ impl TableSpec {
                 focal_length_mm: None,
                 preview: None,
                 still: None,
+                zoom_still: None,
+                zoom_still_from: DEFAULT_ZOOM_STILL_FROM,
                 autofocus: cam.autofocus,
                 af_windows: cam.af_windows,
                 crop_maximum: cam.crop_maximum,

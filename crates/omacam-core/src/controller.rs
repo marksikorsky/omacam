@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use crate::backend::{Awb, Caps, ExposureSettings, Setting};
-use crate::backend::{CameraInfo, Command, Event, Frame, FrameMeta, Purpose, StreamRequest};
+use crate::backend::{CameraInfo, Command, Event, Frame, FrameMeta, Purpose, Size, StreamRequest};
 use crate::capture::{self, CaptureController, Step};
 use crate::exposure;
 use crate::exposure_control::{self, Exposure};
@@ -509,6 +509,24 @@ impl Controller {
         Some(target)
     }
 
+    /// The lens's unbinned still mode, for a single photo zoomed at least
+    /// its `zoom_still_from` into the lens's own view. Bursts merge many
+    /// frames and keep the binned still.
+    fn zoom_still(&self, lens_idx: usize) -> Option<Size> {
+        if self.capture.burst().is_some() {
+            return None;
+        }
+        self.zoomed_still_mode(lens_idx)
+    }
+
+    /// The lens's `zoom_still` if the current zoom asks for it.
+    fn zoomed_still_mode(&self, lens_idx: usize) -> Option<Size> {
+        let lens = self.table.get(lens_idx);
+        let size = lens.zoom_still?;
+        let zoom = self.side()?.planner.zoom();
+        (zoom / lens.zoom >= lens.zoom_still_from - 1e-9).then_some(size)
+    }
+
     fn command(&self, action: Action) -> Command {
         match action {
             Action::Start { generation, target } => {
@@ -522,17 +540,21 @@ impl Controller {
                         raw: false,
                     },
                     Purpose::Still => {
-                        let size = lens.still.or(lens.preview);
+                        let base = lens.still.or(lens.preview);
+                        let size = self.zoom_still(target.lens).or(base);
+                        // The plain still, then the preview mode, which
+                        // always fits: it just ran.
+                        let mut fallbacks: Vec<Size> = Vec::new();
+                        for s in [base, lens.preview].into_iter().flatten() {
+                            if Some(s) != size && !fallbacks.contains(&s) {
+                                fallbacks.push(s);
+                            }
+                        }
                         StreamRequest {
                             purpose: Purpose::Still,
                             size,
                             buffers: self.opts.still_buffers,
-                            // The preview mode always fits: it just ran.
-                            fallbacks: lens
-                                .preview
-                                .filter(|p| Some(*p) != size)
-                                .into_iter()
-                                .collect(),
+                            fallbacks,
                             // A burst merges the raw frames.
                             raw: self.opts.raw_merge && self.capture.burst().is_some(),
                         }
@@ -998,8 +1020,10 @@ impl Controller {
         let autofocus = l.autofocus;
         // Only a single still can reuse the preview. HDR and Night need
         // the burst exposure lock and multiple frames even when libcamera
-        // chooses both sizes, or the two modes are the same size.
-        let same_mode = l.still.is_none() || l.still == l.preview;
+        // chooses both sizes, or the two modes are the same size. A zoomed
+        // still asks for its own larger mode.
+        let same_mode =
+            (l.still.is_none() || l.still == l.preview) && self.zoomed_still_mode(lens).is_none();
         let mode = match self.opts.capture_mode {
             capture::Mode::Full if same_mode => capture::Mode::Quick,
             capture::Mode::Burst(spec) => capture::Mode::Burst(capture::BurstSpec {
@@ -1292,7 +1316,7 @@ fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{FrameData, Location, PixelLayout, Size};
+    use crate::backend::{FrameData, Location, PixelLayout};
     use crate::lens::TableSpec;
 
     fn cameras() -> Vec<CameraInfo> {
@@ -2128,6 +2152,75 @@ axis = [0.56, 0.48]
         let out = c.on_event(frame(gp, "main", 10_000), now);
         assert!(matches!(out[0], Output::Show(_)));
         assert!(!c.view().capturing);
+    }
+
+    /// The main camera with a 50 MP unbinned mode for zoomed photos.
+    fn zoom_still_spec() -> TableSpec {
+        TableSpec::parse(
+            r#"
+max_zoom = 15.0
+[[lens]]
+role = "main"
+id = "main"
+zoom = 1.0
+preview = [2016, 1136]
+still = [4080, 3072]
+zoom_still = [8160, 6144]
+[[lens]]
+role = "tele"
+id = "tele"
+zoom = 4.78
+preview = [2016, 1512]
+"#,
+        )
+        .unwrap()
+    }
+
+    fn still_request(out: &[Output]) -> StreamRequest {
+        match commands(out)[0] {
+            Command::Start { stream, .. } => stream.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_zoomed_photo_uses_the_unbinned_still_mode() {
+        let now = Instant::now();
+        let mut c = Controller::new(&zoom_still_spec(), &cameras(), Options::default());
+        open(&mut c, now);
+        c.set_zoom(2.0, ZoomSource::Preset, now);
+        let stream = still_request(&c.shutter(now));
+        assert_eq!(stream.purpose, Purpose::Still);
+        assert_eq!(stream.size, Some(Size::new(8160, 6144)));
+        assert_eq!(
+            stream.fallbacks,
+            vec![Size::new(4080, 3072), Size::new(2016, 1136)]
+        );
+    }
+
+    #[test]
+    fn an_unzoomed_photo_keeps_the_binned_still_mode() {
+        let now = Instant::now();
+        let mut c = Controller::new(&zoom_still_spec(), &cameras(), Options::default());
+        open(&mut c, now);
+        c.set_zoom(1.4, ZoomSource::Preset, now);
+        let stream = still_request(&c.shutter(now));
+        assert_eq!(stream.size, Some(Size::new(4080, 3072)));
+        assert_eq!(stream.fallbacks, vec![Size::new(2016, 1136)]);
+    }
+
+    #[test]
+    fn a_zoomed_burst_keeps_the_binned_still_mode() {
+        let now = Instant::now();
+        let opts = Options {
+            capture_mode: capture::Mode::Burst(capture::BurstSpec::NIGHT),
+            ..Options::default()
+        };
+        let mut c = Controller::new(&zoom_still_spec(), &cameras(), opts);
+        open(&mut c, now);
+        c.set_zoom(3.0, ZoomSource::Preset, now);
+        let stream = still_request(&c.shutter(now));
+        assert_eq!(stream.size, Some(Size::new(4080, 3072)));
     }
 
     #[test]

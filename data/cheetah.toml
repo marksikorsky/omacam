@@ -17,6 +17,10 @@
 #   it is derived from the preview and still sizes (whole-factor binning, a
 #   centered crop): the main camera's 16:9 preview is 0.99 x 0.74 of its 4:3
 #   sensor.
+# zoom_still: a larger, unbinned still mode for zoomed photos, [w, h]. A
+#   single photo at or past zoom_still_from (default 1.5) times the lens's
+#   own view is taken in it, so the zoom crop has real pixels instead of a
+#   crop of the binned still. Bursts (HDR, Night) keep the still mode.
 # true_framing: draw a preview that covers less than the lens's whole view
 #   at its true size inside it, so every lens frames the scene alike (with
 #   empty bands where the preview doesn't reach). Off by default: such a
