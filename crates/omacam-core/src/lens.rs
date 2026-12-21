@@ -534,7 +534,8 @@ mod tests {
         assert_eq!(main.still, Some(Size::new(4072, 3072)));
         assert_eq!(wide.preview, Some(Size::new(2008, 1512)));
         assert_eq!(wide.still, Some(Size::new(4024, 3024)));
-        assert!(!main.autofocus && !wide.autofocus);
+        // Only the main camera focuses (checked on the phone).
+        assert!(main.autofocus && !wide.autofocus);
 
         let only_main = spec.resolve(&cams[1..]);
         assert_eq!(only_main.lenses().len(), 1);

@@ -1,7 +1,7 @@
 # Lens table for the Google Pixel 9 Pro XL (komodo, zumapro) running
 # Omamobile, in the same format as data/cheetah.toml, which explains every
-# field. Chosen when the device tree says google,zumapro-komodo. Only the
-# main and ultrawide cameras are listed.
+# field. Chosen when the device tree says google,zumapro-komodo. The
+# front and telephoto cameras show up only when their sensors bind.
 #
 # zoom: nominal labels, not yet derived from fields of view.
 # preview/still: half-size sensor modes for preview and full resolution for
@@ -10,7 +10,8 @@
 # rotation: left out, to use the camera stack's Rotation property.
 # f_number, focal_length_35mm, focal_length_mm: left out; the optics are not
 #   yet sourced.
-# autofocus: off until validated.
+# autofocus: the main camera's AK7375 (checked on the phone); the others
+#   are fixed focus for now.
 
 device = "komodo"
 max_zoom = 8.0
@@ -22,7 +23,8 @@ id = "/base/soc/usi@108c00c0/i2c@108c0000/camera@3d"
 zoom = 1.0
 preview = [2024, 1536]
 still = [4072, 3072]
-autofocus = false
+# Contrast autofocus through the AK7375 (checked on the phone 12-21).
+autofocus = true
 # The S5KGNK's unbinned 50 MP mode (needs its data file's 8160x6144 mode),
 # quad Bayer: 2x and past are cropped from it.
 zoom_still = [8160, 6144]
