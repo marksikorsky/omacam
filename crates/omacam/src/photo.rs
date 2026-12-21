@@ -364,7 +364,8 @@ pub fn develop_quad_window(
     let finish = omacam_merge::RawFinish {
         isp: raw_finish(p, raw),
         first_red: (raw.first_red.0 as usize, raw.first_red.1 as usize),
-        gain: 1.0,
+        // The preview's digital gain, which the ISP would have added.
+        gain: p.frame.meta.digital_gain.unwrap_or(1.0).max(1.0),
     };
     // A Picture isn't Sync: only the raw bytes go to the threads.
     let (data, size, stride) = (&raw.data, raw.size, raw.stride as usize);

@@ -219,6 +219,10 @@ pub struct Controller {
     focus: FocusController,
     exposure: Exposure,
     last_meta: Option<(usize, FrameMeta)>,
+    /// The preview's digital gain, carried to a held quad-Bayer still:
+    /// the ISP adds it past the sensor's analog gain, and the still's
+    /// raw frame doesn't have it.
+    held_digital_gain: Option<f32>,
     suspended: bool,
     retry_at: Option<Instant>,
     mode: Mode,
@@ -254,6 +258,7 @@ impl Controller {
             focus: FocusController::new(),
             exposure: Exposure::new(),
             last_meta: None,
+            held_digital_gain: None,
             suspended: true,
             retry_at: None,
             mode: Mode::Photo,
@@ -1099,6 +1104,11 @@ impl Controller {
                             settings.white_balance = Setting::Manual(Awb::Gains(gains));
                         }
                         target.controls.settings = Some(settings);
+                        self.held_digital_gain = self
+                            .last_meta
+                            .as_ref()
+                            .and_then(|(_, m)| m.digital_gain)
+                            .filter(|g| *g > 1.0);
                         self.capture.hold_still();
                     }
                     self.request(Some(target), now, out);
@@ -1157,6 +1167,7 @@ impl Controller {
     }
 
     fn restore_preview(&mut self, now: Instant, out: &mut Vec<Output>) {
+        self.held_digital_gain = None;
         if let Some(mut target) = self.target(Purpose::Preview) {
             let locked = self.capture.locked().clone();
             target.controls.exposure_us = locked.exposure_us;
@@ -1206,8 +1217,13 @@ impl Controller {
         out
     }
 
-    fn picture(&self, frame: Frame, lens_idx: usize, purpose: Purpose) -> Output {
+    fn picture(&self, mut frame: Frame, lens_idx: usize, purpose: Purpose) -> Output {
         let lens = self.table.get(lens_idx).clone();
+        if purpose == Purpose::Still {
+            if let (Some(g), Some(_)) = (self.held_digital_gain, frame.raw.as_ref()) {
+                frame.meta.digital_gain = Some(g);
+            }
+        }
         let zoom = self.side().map(|s| s.planner.zoom()).unwrap_or(1.0);
         let transform = self.transform_for(&lens.id, purpose).unwrap_or_default();
         Output::Picture(Box::new(Picture {
@@ -2342,6 +2358,43 @@ preview = [2016, 1512]
             }
         }
         assert_eq!(kept, Some(0));
+    }
+
+    #[test]
+    fn a_quad_bayer_still_carries_the_preview_digital_gain() {
+        let now = Instant::now();
+        let mut c = Controller::new(&zoom_still_spec(), &cameras(), Options::default());
+        let (g, _, _) = start_of(&c.resume(now));
+        c.on_event(started(g, "main"), now);
+        // A dark preview: the ISP adds 4x past the sensor's gain.
+        let mut dark = frame(g, "main", 10_000);
+        if let Event::Frame(f) = &mut dark {
+            f.meta.digital_gain = Some(4.0);
+        }
+        c.on_event(dark, now);
+        c.set_zoom(2.0, ZoomSource::Preset, now);
+        let (gs, _, _) = start_of(&c.shutter(now));
+        c.on_event(started(gs, "main"), now);
+        let mut still = frame(gs, "main", 10_000);
+        if let Event::Frame(f) = &mut still {
+            f.meta.digital_gain = Some(1.0);
+            f.raw = Some(Box::new(crate::backend::RawFrame {
+                size: Size::new(8160, 6144),
+                stride: 10200,
+                first_red: (1, 0),
+                data: Vec::new(),
+                isp: Default::default(),
+            }));
+        }
+        let out = c.on_event(still, now);
+        let picture = out
+            .iter()
+            .find_map(|o| match o {
+                Output::Picture(p) => Some(p),
+                _ => None,
+            })
+            .expect("a picture");
+        assert_eq!(picture.frame.meta.digital_gain, Some(4.0));
     }
 
     #[test]
