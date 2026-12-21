@@ -23,6 +23,10 @@ zoom = 1.0
 preview = [2024, 1536]
 still = [4072, 3072]
 autofocus = false
+# The S5KGNK's unbinned 50 MP mode (needs its data file's 8160x6144 mode),
+# quad Bayer: 2x and past are cropped from it.
+zoom_still = [8160, 6144]
+zoom_still_quad_bayer = true
 
 [[lens]]
 role = "ultrawide"
