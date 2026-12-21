@@ -545,13 +545,10 @@ impl Controller {
     fn zoomed_preview_mode(&self, lens_idx: usize) -> Option<Size> {
         let lens = self.table.get(lens_idx);
         let size = lens.zoom_preview?;
-        // A recording keeps the stream it started with: no restart.
-        if self.recording {
-            return self
-                .switch
-                .wanted()
-                .filter(|w| w.camera == lens.id && w.purpose == Purpose::Preview)
-                .and_then(|w| w.size);
+        // Video keeps its frame rate (and a recording its stream): the
+        // larger mode is for photos.
+        if self.mode == Mode::Video {
+            return None;
         }
         let zoom = self.side()?.planner.zoom();
         (zoom / lens.zoom >= lens.zoom_preview_from - 1e-9).then_some(size)
@@ -693,7 +690,11 @@ impl Controller {
         let mut out = Vec::new();
         if !self.recording && !self.capture.is_busy() && self.mode != mode {
             self.mode = mode;
-            self.push_frame_rate(&mut out);
+            if self.preview_mode_changes() {
+                self.request_preview(Instant::now(), &mut out);
+            } else {
+                self.push_frame_rate(&mut out);
+            }
         }
         out
     }
@@ -775,15 +776,6 @@ impl Controller {
     /// and photos wait.
     pub fn set_recording(&mut self, on: bool) {
         self.recording = on && self.mode == Mode::Video;
-    }
-
-    /// The recording ended: the stream the zoom now asks for (a zoomed
-    /// preview mode the recording held off, or back from one).
-    pub fn recording_stopped(&mut self, now: Instant) -> Vec<Output> {
-        let mut out = Vec::new();
-        self.recording = false;
-        self.request_preview(now, &mut out);
-        out
     }
 
     /// The lens streaming the preview, with its stream generation.
@@ -2285,11 +2277,16 @@ preview = [2016, 1512]
         c.on_event(frame(g, "main", 10_000), now);
         // Within the zoomed range: the same stream.
         assert!(commands(&c.set_zoom(3.0, ZoomSource::Preset, now)).is_empty());
-        // Recording keeps the stream it started with.
-        c.set_mode(Mode::Video);
-        c.set_recording(true);
-        assert!(commands(&c.set_zoom(1.0, ZoomSource::Preset, now)).is_empty());
-        let (g, size) = preview_size(&c.recording_stopped(now));
+        // Video keeps its frame rate in the binned mode.
+        let (g, size) = preview_size(&c.set_mode(Mode::Video));
+        assert_eq!(size, Some(Size::new(2032, 1536)));
+        c.on_event(started(g, "main"), now);
+        c.on_event(frame(g, "main", 10_000), now);
+        let (g, size) = preview_size(&c.set_mode(Mode::Photo));
+        assert_eq!(size, Some(Size::new(4080, 3072)));
+        c.on_event(started(g, "main"), now);
+        c.on_event(frame(g, "main", 10_000), now);
+        let (g, size) = preview_size(&c.set_zoom(1.0, ZoomSource::Preset, now));
         assert_eq!(size, Some(Size::new(2032, 1536)));
         c.on_event(started(g, "main"), now);
         c.on_event(frame(g, "main", 10_000), now);
