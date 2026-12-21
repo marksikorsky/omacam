@@ -26,6 +26,10 @@ struct Rig {
 
 impl Rig {
     fn new(opts: FakeOptions) -> Rig {
+        Self::with_table(opts, &TableSpec::cheetah())
+    }
+
+    fn with_table(opts: FakeOptions, table: &TableSpec) -> Rig {
         let (tx, events) = mpsc::channel();
         let backend = FakeBackend::spawn(
             Box::new(move |e| {
@@ -37,7 +41,7 @@ impl Rig {
             Event::Cameras(c) => c,
             other => panic!("expected cameras, got {other:?}"),
         };
-        let controller = Controller::new(&TableSpec::cheetah(), &cameras, Options::default());
+        let controller = Controller::new(table, &cameras, Options::default());
         Rig {
             backend,
             events,
@@ -290,4 +294,75 @@ fn a_busy_camera_is_retried_until_it_frees() {
     assert!(rig.run_until(Duration::from_secs(1), |r| !r.errors.is_empty()));
     rig.backend.faults.lock().unwrap().busy.remove(&main);
     assert!(rig.run_until(Duration::from_secs(4), |r| r.showing(MAIN)));
+}
+
+#[test]
+fn komodo_rear_only_and_four_sensor_capture() {
+    use omacam_core::backend::{CameraInfo, Location};
+    const K_MAIN: &str = "/base/soc/usi@108c00c0/i2c@108c0000/camera@3d";
+    const K_WIDE: &str = "/base/soc/usi@108900c0/i2c@10890000/camera@1a";
+    const K_TELE: &str = "/base/soc/usi@108800c0/i2c@10880000/camera@33";
+    const K_FRONT: &str = "/base/soc/usi@108a00c0/i2c@108a0000/camera@1a";
+    for extra in [false, true] {
+        let mut cameras = vec![K_WIDE, K_MAIN];
+        if extra {
+            cameras.extend([K_FRONT, K_TELE]);
+        }
+        let opts = FakeOptions {
+            cameras: cameras
+                .into_iter()
+                .map(|id| CameraInfo {
+                    id: id.into(),
+                    location: if id == K_FRONT {
+                        Location::Front
+                    } else {
+                        Location::Back
+                    },
+                    rotation: if id == K_FRONT || id == K_WIDE {
+                        270
+                    } else {
+                        90
+                    },
+                    model: if id == K_MAIN { "s5kgnk" } else { "imx858" }.into(),
+                    caps: omacam_fake::full_caps(false),
+                    ..CameraInfo::default()
+                })
+                .collect(),
+            ..fast()
+        };
+        let mut rig = Rig::with_table(opts, &TableSpec::komodo());
+        let out = rig.controller.resume(Instant::now());
+        rig.apply(out);
+        assert!(rig.run_until(Duration::from_secs(2), |r| r.showing(K_MAIN)));
+        rig.controller
+            .set_capture_mode(capture::Mode::Burst(capture::BurstSpec::HDR));
+        let out = rig.controller.shutter(Instant::now());
+        rig.apply(out);
+        assert!(rig.run_until(Duration::from_secs(5), |r| r.bursts_done == 1));
+        assert_eq!(rig.bursts.len(), 8);
+        assert!(rig.bursts.iter().all(|(name, _, _)| name == "Main"));
+        rig.shown.clear();
+        assert!(
+            rig.run_until(Duration::from_secs(2), |r| !r.controller.view().capturing
+                && r.showing(K_MAIN))
+        );
+        let out = rig
+            .controller
+            .set_zoom(0.5, ZoomSource::Preset, Instant::now());
+        rig.apply(out);
+        assert!(rig.run_until(Duration::from_secs(2), |r| r.showing(K_WIDE)));
+        let out = rig
+            .controller
+            .set_zoom(5.0, ZoomSource::Preset, Instant::now());
+        rig.apply(out);
+        let selected = if extra { K_TELE } else { K_MAIN };
+        assert!(rig.run_until(Duration::from_secs(2), |r| r.showing(selected)));
+        if extra {
+            let out = rig.controller.flip(Instant::now());
+            rig.apply(out);
+            assert!(rig.run_until(Duration::from_secs(2), |r| r.showing(K_FRONT)));
+            assert_eq!(rig.controller.view().lens_role, Some(Role::Front));
+        }
+        assert!(rig.errors.is_empty(), "{:?}", rig.errors);
+    }
 }

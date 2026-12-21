@@ -16,3 +16,20 @@ name = "Ultrawide"
 id = "/base/soc/usi@108900c0/i2c@10890000/camera@1a"
 zoom = 0.5
 autofocus = false
+
+# These two paths are only returned when the corresponding sensor and
+# receiver are bound. Never infer a telephoto from another IMX858.
+[[lens]]
+role = "front"
+name = "Front"
+id = "/base/soc/usi@108a00c0/i2c@108a0000/camera@1a"
+zoom = 1.0
+autofocus = false
+mirror = true
+
+[[lens]]
+role = "tele"
+name = "Telephoto"
+id = "/base/soc/usi@108800c0/i2c@10880000/camera@33"
+zoom = 5.0
+autofocus = false

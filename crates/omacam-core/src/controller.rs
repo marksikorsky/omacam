@@ -996,10 +996,11 @@ impl Controller {
         };
         let l = self.table.get(lens);
         let autofocus = l.autofocus;
-        // A still mode no bigger than the preview's gains nothing from a
-        // stop and a start: take the next preview frame.
+        // Only a single still can reuse the preview. HDR and Night need
+        // the burst exposure lock and multiple frames even when libcamera
+        // chooses both sizes, or the two modes are the same size.
         let same_mode = l.still.is_none() || l.still == l.preview;
-        let mode = if same_mode {
+        let mode = if same_mode && self.opts.capture_mode == capture::Mode::Full {
             capture::Mode::Quick
         } else {
             self.opts.capture_mode

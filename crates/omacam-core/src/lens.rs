@@ -505,6 +505,64 @@ mod tests {
     }
 
     #[test]
+    fn komodo_front_and_tele_are_optional_and_distinguished_from_the_ultrawide() {
+        let spec = TableSpec::komodo();
+        let main = CameraInfo {
+            id: "/base/soc/usi@108c00c0/i2c@108c0000/camera@3d".into(),
+            location: Location::Back,
+            ..CameraInfo::default()
+        };
+        let imx = |id: &str, location, rotation| CameraInfo {
+            id: id.into(),
+            model: "imx858".into(),
+            location,
+            rotation,
+            ..CameraInfo::default()
+        };
+        let extra = [
+            imx(
+                "/base/soc/usi@108a00c0/i2c@108a0000/camera@1a",
+                Location::Front,
+                270,
+            ),
+            imx(
+                "/base/soc/usi@108800c0/i2c@10880000/camera@33",
+                Location::Back,
+                90,
+            ),
+            imx(
+                "/base/soc/usi@108900c0/i2c@10890000/camera@1a",
+                Location::Back,
+                270,
+            ),
+        ];
+        for mask in 0..8 {
+            let mut cameras = vec![main.clone()];
+            for (i, camera) in extra.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    cameras.push(camera.clone());
+                }
+            }
+            cameras.reverse();
+            let table = spec.resolve(&cameras);
+            assert_eq!(table.lenses().len(), cameras.len());
+            for (i, role) in [Role::Front, Role::Tele, Role::Ultrawide]
+                .into_iter()
+                .enumerate()
+            {
+                let lens = table.by_role(role).map(|idx| table.get(idx));
+                assert_eq!(lens.is_some(), mask & (1 << i) != 0);
+                if let Some(lens) = lens {
+                    assert_eq!(lens.id, extra[i].id);
+                    assert_eq!(lens.rotation, extra[i].rotation);
+                    assert_eq!(lens.zoom, [1.0, 5.0, 0.5][i]);
+                    assert_eq!(lens.mirror, i == 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn builtin_picks_cheetah_elsewhere() {
         let t = TableSpec::builtin(&["google,gs201-cheetah", "google,gs201"])
             .resolve(&cheetah_cameras());
