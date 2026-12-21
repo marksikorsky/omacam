@@ -392,7 +392,7 @@ fn shoulder(x: f32) -> f32 {
 /// One demosaiced pixel to display-encoded RGB in 0..1: black level, white
 /// balance, the clipped-highlight fade, color matrix, look, roll-off, tone
 /// lift, gamut, contrast and gamma.
-fn finish_pixel(rgb: [f32; 3], shading: [f32; 3], p: &IspParams) -> [f32; 3] {
+fn finish_pixel(rgb: [f32; 3], shading: [f32; 3], p: &IspParams, tone: &ToneLut) -> [f32; 3] {
     let k = 1.0 / (1.0 - p.black);
     let sensor: [f32; 3] = std::array::from_fn(|c| (rgb[c] - p.black) * k * shading[c]);
     let mut c = [
@@ -437,16 +437,52 @@ fn finish_pixel(rgb: [f32; 3], shading: [f32; 3], p: &IspParams) -> [f32; 3] {
             g = g.min(luma / -ch);
         }
     }
-    let e = p.contrast_exp;
-    c.map(|v| {
-        let v = (luma + (v - luma) * g).clamp(0.0, 1.0);
-        let v = if v < 0.5 {
-            0.5 * (v / 0.5).powf(e)
-        } else {
-            1.0 - 0.5 * ((1.0 - v) / 0.5).powf(e)
-        };
-        v.powf(p.gamma)
-    })
+    c.map(|v| tone.get((luma + (v - luma) * g).clamp(0.0, 1.0)))
+}
+
+/// The contrast curve and the display encoding, tabulated: two powers a
+/// channel were most of the finish's time, and its output is 8 bits.
+struct ToneLut(Vec<f32>);
+
+impl ToneLut {
+    const STEPS: usize = 4096;
+
+    fn new(p: &IspParams) -> ToneLut {
+        let e = p.contrast_exp;
+        ToneLut(
+            (0..=Self::STEPS)
+                .map(|i| {
+                    let v = i as f32 / Self::STEPS as f32;
+                    let v = if v < 0.5 {
+                        0.5 * (v / 0.5).powf(e)
+                    } else {
+                        1.0 - 0.5 * ((1.0 - v) / 0.5).powf(e)
+                    };
+                    v.powf(p.gamma)
+                })
+                .collect(),
+        )
+    }
+
+    /// The curve at `v` in 0..1, interpolated.
+    #[inline]
+    fn get(&self, v: f32) -> f32 {
+        let x = v * Self::STEPS as f32;
+        let i = (x as usize).min(Self::STEPS - 1);
+        let t = x - i as f32;
+        self.0[i] + (self.0[i + 1] - self.0[i]) * t
+    }
+}
+
+/// e^x for x <= 0, as (1 + x/256)^256: the post-filter's weights, where
+/// the last percent doesn't matter and exp() was half its time.
+#[inline]
+fn exp_neg(x: f32) -> f32 {
+    let mut v = (1.0 + x * (1.0 / 256.0)).max(0.0);
+    for _ in 0..8 {
+        v *= v;
+    }
+    v
 }
 
 /// The chroma filter's 16 taps: 8 at radius 2, 8 at radius 4, as the
@@ -503,7 +539,7 @@ fn post(c: &[f32], w: usize, h: usize, d: Detail) -> Vec<f32> {
                     let yn = luma[clamp(x as isize + k, y as isize + j)];
                     let wt = if j == 0 || k == 0 { 2.0 } else { 1.0 };
                     let dd = (yn - yc) * inv_den;
-                    let ws = wt * (-dd * dd).exp();
+                    let ws = wt * exp_neg(-dd * dd);
                     blur += wt * yn;
                     ss += ws * yn;
                     sw += ws;
@@ -531,7 +567,7 @@ fn post(c: &[f32], w: usize, h: usize, d: Detail) -> Vec<f32> {
                 let ddy = (yn - yc) * inv_y;
                 let db = (nb - cc[0]) * inv_c;
                 let dr = (nr - cc[1]) * inv_c;
-                let wt = wk * (-ddy * ddy - db * db - dr * dr).exp();
+                let wt = wk * exp_neg(-ddy * ddy - db * db - dr * dr);
                 sb += wt * nb;
                 sr += wt * nr;
                 cw += wt;
@@ -552,6 +588,7 @@ fn post(c: &[f32], w: usize, h: usize, d: Detail) -> Vec<f32> {
 pub fn finish(m: &Mosaic, p: &IspParams) -> Vec<f32> {
     let (w, h) = (m.width, m.height);
     let d = dpc(m);
+    let tone = ToneLut::new(p);
     let mut rgb = vec![0.0f32; w * h * 3];
     rgb.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
         for (x, o) in row.chunks_exact_mut(3).enumerate() {
@@ -560,6 +597,7 @@ pub fn finish(m: &Mosaic, p: &IspParams) -> Vec<f32> {
                 debayer_at(&d, w, h, x, y, m.first_red),
                 shading,
                 p,
+                &tone,
             ));
         }
     });
