@@ -675,6 +675,17 @@ impl Worker {
             self.opts.exposure_hints,
             awb_modes,
         );
+        // Start where the lens was (the preview's focus, a still's or the
+        // preview's after one): a restarted stream otherwise starts the
+        // lens from its rest and the autofocus searches again. Continuous
+        // focus takes over from the first requeued request.
+        let lens_hint = controls
+            .lens_position
+            .filter(|_| controls.settings.is_none_or(|s| s.lens.is_auto()));
+        if let Some(p) = lens_hint {
+            let _ = start_controls.set(controls::AfMode::Manual);
+            let _ = start_controls.set(controls::LensPosition(p));
+        }
         cam.start(Some(&start_controls)).map_err(at("start"))?;
 
         let sensor_model = cam
@@ -694,7 +705,12 @@ impl Worker {
             awb_modes,
             lent: HashMap::new(),
             idle: Vec::new(),
-            pending_controls: None,
+            pending_controls: lens_hint
+                .filter(|_| controls.af_continuous)
+                .map(|_| Controls {
+                    af_continuous: true,
+                    ..Controls::default()
+                }),
             max_fps,
             raw,
             sensor_model,

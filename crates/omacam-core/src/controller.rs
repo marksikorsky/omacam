@@ -1129,6 +1129,8 @@ impl Controller {
             let locked = self.capture.locked().clone();
             target.controls.exposure_us = locked.exposure_us;
             target.controls.analog_gain = locked.analog_gain;
+            // Back where the preview had focused, not from the lens's rest.
+            target.controls.lens_position = locked.lens_position;
             self.request(Some(target), now, out);
         }
     }
