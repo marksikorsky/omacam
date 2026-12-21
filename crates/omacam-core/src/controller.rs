@@ -2239,8 +2239,8 @@ preview = [2016, 1512]
             other => panic!("{other:?}"),
         }
         c.on_event(started(gs, "main"), now);
-        // No AE state and no wait: the first frame past the discards that
-        // shows the held exposure is the picture.
+        // No AE state and no wait: the first frame that shows the held
+        // exposure is the picture.
         let mut kept = None;
         for i in 0..=capture::MIN_DISCARD {
             let out = c.on_event(
@@ -2251,7 +2251,7 @@ preview = [2016, 1512]
                 kept = Some(i);
             }
         }
-        assert_eq!(kept, Some(capture::MIN_DISCARD));
+        assert_eq!(kept, Some(0));
     }
 
     #[test]

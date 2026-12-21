@@ -374,7 +374,9 @@ impl CaptureController {
         let held = *held;
         let elapsed = now.saturating_duration_since(*first.get_or_insert(now));
         let previous = std::mem::replace(last_gains, meta.color_gains);
-        if seen <= MIN_DISCARD {
+        // A held still's frames say whether they have its settings; others
+        // drop the first few, which may still have the old ones.
+        if seen <= MIN_DISCARD && !held {
             return Step::Discard;
         }
         let close = |a: [f32; 2], b: [f32; 2], within: f64| {
