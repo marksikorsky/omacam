@@ -117,7 +117,13 @@ pub fn develop_quad_bayer(
                 }
             }
         });
-    let rgb = raw::finish(&quads, qw, qh, &finish.isp, finish.first_red, finish.gain);
+    // The window's shading is its place in the frame's.
+    let mut isp = finish.isp.clone();
+    if let Some(s) = &mut isp.shading {
+        s.origin = (win.0, win.1);
+        s.frame = (width, height);
+    }
+    let rgb = raw::finish(&quads, qw, qh, &isp, finish.first_red, finish.gain);
     drop(quads);
 
     let (ox, oy) = (rx - win.0, ry - win.1);
@@ -203,6 +209,7 @@ mod tests {
                 contrast_exp: 1.0,
                 look: crate::isp::Look::default(),
                 detail: crate::isp::Detail::default(),
+                shading: None,
             },
             first_red: (1, 0),
             gain: 1.0,

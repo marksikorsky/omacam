@@ -89,6 +89,35 @@ pub struct IspParams {
     pub contrast_exp: f32,
     pub look: Look,
     pub detail: Detail,
+    /// The lens shading correction, where the tuning file has one.
+    pub shading: Option<Shading>,
+}
+
+/// libcamera's radial lens shading (Omamobile's LensShading): each color
+/// times 1 + k1 r^2 + k2 r^4, after the black level and before the white
+/// balance, with r the distance from the sensor's center over half its
+/// diagonal.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Shading {
+    pub k1: [f32; 3],
+    pub k2: [f32; 3],
+    /// Where the picture's top-left pixel sits in the whole frame, and the
+    /// whole frame's size: a window of a frame is corrected as its place
+    /// in the frame is.
+    pub origin: (usize, usize),
+    pub frame: (usize, usize),
+}
+
+impl Shading {
+    /// The gains of the pixel at (x, y) of the picture.
+    fn gains(&self, x: usize, y: usize) -> [f32; 3] {
+        let (fw, fh) = (self.frame.0.max(1) as f32, self.frame.1.max(1) as f32);
+        let diagonal2 = (fw * fw + fh * fh) / 4.0;
+        let px = (self.origin.0 + x) as f32 + 0.5 - fw / 2.0;
+        let py = (self.origin.1 + y) as f32 + 0.5 - fh / 2.0;
+        let r2 = (px * px + py * py) / diagonal2;
+        std::array::from_fn(|c| 1.0 + r2 * (self.k1[c] + r2 * self.k2[c]))
+    }
 }
 
 /// What a camera's libcamera tuning file (the simple pipeline's YAML)
@@ -98,6 +127,8 @@ pub struct IspParams {
 pub struct Tuning {
     pub look: Look,
     pub detail: Detail,
+    /// LensShading's k1 and k2 (red, green, blue), if it has them.
+    pub shading: Option<([f32; 3], [f32; 3])>,
 }
 
 impl Tuning {
@@ -152,6 +183,14 @@ impl Tuning {
                 ("Detail", "sharpen") => t.detail.sharpen = one.unwrap_or(0.0),
                 ("Detail", "denoise") => t.detail.denoise = one.unwrap_or(0.0),
                 ("Detail", "chromaDenoise") => t.detail.chroma_denoise = one.unwrap_or(0.0),
+                ("LensShading", "k1") if nums.len() == 3 => {
+                    let k2 = t.shading.map_or([0.0; 3], |s| s.1);
+                    t.shading = Some(([nums[0], nums[1], nums[2]], k2));
+                }
+                ("LensShading", "k2") if nums.len() == 3 => {
+                    let k1 = t.shading.map_or([0.0; 3], |s| s.0);
+                    t.shading = Some((k1, [nums[0], nums[1], nums[2]]));
+                }
                 _ => {}
             }
         }
@@ -313,9 +352,9 @@ fn shoulder(x: f32) -> f32 {
 /// One demosaiced pixel to display-encoded RGB in 0..1: black level, white
 /// balance, the clipped-highlight fade, color matrix, look, roll-off, tone
 /// lift, gamut, contrast and gamma.
-fn finish_pixel(rgb: [f32; 3], p: &IspParams) -> [f32; 3] {
+fn finish_pixel(rgb: [f32; 3], shading: [f32; 3], p: &IspParams) -> [f32; 3] {
     let k = 1.0 / (1.0 - p.black);
-    let sensor = rgb.map(|v| (v - p.black) * k);
+    let sensor: [f32; 3] = std::array::from_fn(|c| (rgb[c] - p.black) * k * shading[c]);
     let mut c = [
         sensor[0] * p.awb[0],
         sensor[1] * p.awb[1],
@@ -476,7 +515,12 @@ pub fn finish(m: &Mosaic, p: &IspParams) -> Vec<f32> {
     let mut rgb = vec![0.0f32; w * h * 3];
     rgb.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
         for (x, o) in row.chunks_exact_mut(3).enumerate() {
-            o.copy_from_slice(&finish_pixel(debayer_at(&d, w, h, x, y, m.first_red), p));
+            let shading = p.shading.map_or([1.0; 3], |s| s.gains(x, y));
+            o.copy_from_slice(&finish_pixel(
+                debayer_at(&d, w, h, x, y, m.first_red),
+                shading,
+                p,
+            ));
         }
     });
     drop(d);
@@ -498,6 +542,7 @@ mod tests {
             contrast_exp: 1.0,
             look: Look::default(),
             detail: Detail::default(),
+            shading: None,
         }
     }
 
@@ -544,6 +589,33 @@ mod tests {
         let d = Detail::for_gain(t.detail, 1.0, 8.5);
         assert!((d.denoise - 0.043732).abs() < 1e-5 && (d.sharpen - 0.29569).abs() < 1e-4);
         assert_eq!(Tuning::parse(""), Tuning::default());
+    }
+
+    #[test]
+    fn lens_shading_comes_from_the_tuning_file_and_grows_to_the_corners() {
+        let yaml = "algorithms:\n  - LensShading:\n      k1: [ 1.9508, 1.9626, 1.9289 ]\n      k2: [ -0.3846, -0.3776, -0.3400 ]\n  - Awb:\n";
+        let (k1, k2) = Tuning::parse(yaml).shading.unwrap();
+        assert_eq!((k1[1], k2[2]), (1.9626, -0.34));
+        let s = Shading {
+            k1,
+            k2,
+            origin: (0, 0),
+            frame: (400, 300),
+        };
+        // The center is left alone; a corner (r = 1) gets 1 + k1 + k2.
+        let c = s.gains(199, 149);
+        assert!(c.iter().all(|g| (g - 1.0).abs() < 1e-3), "{c:?}");
+        let corner = s.gains(0, 0);
+        assert!(
+            (corner[0] - (1.0 + k1[0] + k2[0])).abs() < 0.02,
+            "{corner:?}"
+        );
+        // A window keeps its place in the frame.
+        let w = Shading {
+            origin: (200, 150),
+            ..s
+        };
+        assert_eq!(w.gains(0, 0), s.gains(200, 150));
     }
 
     #[test]
