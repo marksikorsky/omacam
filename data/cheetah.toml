@@ -21,6 +21,9 @@
 #   single photo at or past zoom_still_from (default 1.5) times the lens's
 #   own view is taken in it, so the zoom crop has real pixels instead of a
 #   crop of the binned still. Bursts (HDR, Night) keep the still mode.
+#   zoom_still_quad_bayer = true: that mode reads the sensor's 2x2 groups
+#   of same-color pixels as they sit; the photo is developed from its raw
+#   frame (remosaiced, then finished as the ISP would).
 # true_framing: draw a preview that covers less than the lens's whole view
 #   at its true size inside it, so every lens frames the scene alike (with
 #   empty bands where the preview doesn't reach). Off by default: such a

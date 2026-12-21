@@ -324,6 +324,64 @@ fn raw_finish(
     }
 }
 
+/// A zoomed still in a quad-Bayer mode (the lens's `zoom_still`, see
+/// [`omacam_core::lens::Lens::zoom_still_quad_bayer`]): the view's window
+/// of its raw frame, remosaiced and finished as the ISP would, as XRGB8888
+/// pixels with their width and height. None for any other picture.
+pub fn develop_quad_window(
+    p: &omacam_core::controller::Picture,
+    portrait_aspect: Option<f64>,
+) -> Option<Result<(Vec<u8>, u32, u32)>> {
+    let raw = p.frame.raw.as_ref()?;
+    if !p.lens.zoom_still_quad_bayer || Some(raw.size) != p.lens.zoom_still {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let window = omacam_core::framing::frame_window(&p.transform, raw.size, portrait_aspect);
+    let (x, y, w, h) = window_rect(raw.size.width, raw.size.height, window);
+    let finish = omacam_merge::RawFinish {
+        isp: raw_finish(p, raw),
+        first_red: (raw.first_red.0 as usize, raw.first_red.1 as usize),
+        gain: 1.0,
+    };
+    // A Picture isn't Sync: only the raw bytes go to the threads.
+    let (data, size, stride) = (&raw.data, raw.size, raw.stride as usize);
+    let developed = merge_pool().and_then(|pool| {
+        pool.install(|| {
+            let image = omacam_merge::develop_quad_bayer(
+                data,
+                size.width as usize,
+                size.height as usize,
+                stride,
+                (x as usize, y as usize, w as usize, h as usize),
+                &finish,
+            )?;
+            Ok(xrgb(&image))
+        })
+    });
+    tracing::info!(
+        "developed {w}x{h} of a {}x{} quad-Bayer frame in {} ms",
+        size.width,
+        size.height,
+        started.elapsed().as_millis()
+    );
+    Some(developed.map(|d| (d, w, h)))
+}
+
+/// RGB to XRGB8888 (B, G, R, X in memory).
+fn xrgb(image: &omacam_merge::RgbImage) -> Vec<u8> {
+    use rayon::prelude::*;
+    let mut data = vec![0u8; image.data.len() / 3 * 4];
+    data.par_chunks_mut(4 * 4096)
+        .zip(image.data.par_chunks(3 * 4096))
+        .for_each(|(o, p)| {
+            for (o, p) in o.chunks_exact_mut(4).zip(p.chunks_exact(3)) {
+                o.copy_from_slice(&[p[2], p[1], p[0], 255]);
+            }
+        });
+    data
+}
+
 /// The burst's raw frames as quads, if every frame has one and they match.
 fn raw_quads(
     frames: &[omacam_core::controller::Picture],
@@ -444,16 +502,7 @@ fn picture_from(
     mut picture: omacam_core::controller::Picture,
     image: &omacam_merge::RgbImage,
 ) -> omacam_core::controller::Picture {
-    use rayon::prelude::*;
-    // XRGB8888 in memory is B, G, R, X.
-    let mut data = vec![0u8; image.data.len() / 3 * 4];
-    data.par_chunks_mut(4 * 4096)
-        .zip(image.data.par_chunks(3 * 4096))
-        .for_each(|(o, p)| {
-            for (o, p) in o.chunks_exact_mut(4).zip(p.chunks_exact(3)) {
-                o.copy_from_slice(&[p[2], p[1], p[0], 255]);
-            }
-        });
+    let data = xrgb(image);
     picture.frame.stride = image.width as u32 * 4;
     picture.frame.layout = PixelLayout::Xrgb8888;
     picture.frame.data = omacam_core::backend::FrameData::Memory(data);

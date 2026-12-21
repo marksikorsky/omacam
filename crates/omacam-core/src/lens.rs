@@ -51,6 +51,10 @@ pub struct Lens {
     pub zoom_still: Option<Size>,
     /// This lens's zoom (1 = its whole view) from which `zoom_still` is used.
     pub zoom_still_from: f64,
+    /// `zoom_still` reads each 2x2 group of same-color pixels as it sits
+    /// (quad Bayer): the software ISP can't debayer it, so the photo is
+    /// taken from the raw frame and remosaiced (`zoom_still_quad_bayer`).
+    pub zoom_still_quad_bayer: bool,
     /// Table says it focuses, and the camera has autofocus.
     pub autofocus: bool,
     pub af_windows: bool,
@@ -157,6 +161,8 @@ struct LensEntry {
     still: Option<[u32; 2]>,
     zoom_still: Option<[u32; 2]>,
     zoom_still_from: Option<f64>,
+    #[serde(default)]
+    zoom_still_quad_bayer: bool,
     #[serde(default)]
     autofocus: bool,
     #[serde(default)]
@@ -319,6 +325,7 @@ impl TableSpec {
                     still: e.still.map(|[w, h]| Size::new(w, h)),
                     zoom_still: e.zoom_still.map(|[w, h]| Size::new(w, h)),
                     zoom_still_from: e.zoom_still_from.unwrap_or(DEFAULT_ZOOM_STILL_FROM),
+                    zoom_still_quad_bayer: e.zoom_still_quad_bayer,
                     autofocus: e.autofocus && cam.autofocus,
                     af_windows: cam.af_windows,
                     crop_maximum: cam.crop_maximum,
@@ -361,6 +368,7 @@ impl TableSpec {
                 still: None,
                 zoom_still: None,
                 zoom_still_from: DEFAULT_ZOOM_STILL_FROM,
+                zoom_still_quad_bayer: false,
                 autofocus: cam.autofocus,
                 af_windows: cam.af_windows,
                 crop_maximum: cam.crop_maximum,

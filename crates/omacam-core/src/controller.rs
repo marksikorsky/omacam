@@ -555,8 +555,10 @@ impl Controller {
                             size,
                             buffers: self.opts.still_buffers,
                             fallbacks,
-                            // A burst merges the raw frames.
-                            raw: self.opts.raw_merge && self.capture.burst().is_some(),
+                            // A burst merges the raw frames; a quad-Bayer
+                            // zoomed still is developed from its raw frame.
+                            raw: (self.opts.raw_merge && self.capture.burst().is_some())
+                                || (lens.zoom_still_quad_bayer && size == lens.zoom_still),
                         }
                     }
                 };
@@ -2166,6 +2168,7 @@ zoom = 1.0
 preview = [2016, 1136]
 still = [4080, 3072]
 zoom_still = [8160, 6144]
+zoom_still_quad_bayer = true
 [[lens]]
 role = "tele"
 id = "tele"
@@ -2192,6 +2195,7 @@ preview = [2016, 1512]
         let stream = still_request(&c.shutter(now));
         assert_eq!(stream.purpose, Purpose::Still);
         assert_eq!(stream.size, Some(Size::new(8160, 6144)));
+        assert!(stream.raw, "a quad-Bayer still is developed from raw");
         assert_eq!(
             stream.fallbacks,
             vec![Size::new(4080, 3072), Size::new(2016, 1136)]
@@ -2206,6 +2210,7 @@ preview = [2016, 1512]
         c.set_zoom(1.4, ZoomSource::Preset, now);
         let stream = still_request(&c.shutter(now));
         assert_eq!(stream.size, Some(Size::new(4080, 3072)));
+        assert!(!stream.raw);
         assert_eq!(stream.fallbacks, vec![Size::new(2016, 1136)]);
     }
 
