@@ -819,7 +819,10 @@ mod tests {
         // shutter cap would ask for gain 19.4; the camera stops at 16.
         assert_eq!(night.exposure(80_000, 16.0), (80_000, 16.0));
         // Below the camera's limit nothing changes.
-        assert_eq!(night.exposure(100_000, 8.0), BurstSpec::NIGHT.exposure(100_000, 8.0));
+        assert_eq!(
+            night.exposure(100_000, 8.0),
+            BurstSpec::NIGHT.exposure(100_000, 8.0)
+        );
     }
 
     #[test]
