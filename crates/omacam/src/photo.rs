@@ -248,18 +248,71 @@ pub fn to_rgb(raw: &Raw<'_>) -> omacam_merge::RgbImage {
     img
 }
 
-/// The merge's threads: one core left free and a lower priority, so the
-/// viewfinder keeps moving while a burst merges.
-fn merge_pool() -> Result<rayon::ThreadPool> {
+/// The CPUs to keep photo processing on, from each CPU's capacity (the
+/// kernel's `cpu_capacity`, 1024 for the fastest): all but the fastest
+/// ones, where those are a prime core or two above two slower kinds (a
+/// quarter of the CPUs at most). None where the CPUs are alike or come in
+/// two halves: then every core is used.
+///
+/// The prime core is the phone's hot spot. Merging a burst on seven
+/// threads, the Pixel 9 Pro XL's peaked at 75 C (HDR) and 86 C (Night)
+/// with the middle cores at 68 to 70 C; off it, at 63 and 65 C for a
+/// merge a quarter longer (2.5 to 3.1 s).
+fn cooler_cpus(capacity: &[(usize, u32)]) -> Option<Vec<usize>> {
+    let top = capacity.iter().map(|&(_, c)| c).max()?;
+    let mut kinds: Vec<u32> = capacity.iter().map(|&(_, c)| c).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    let rest: Vec<usize> = capacity
+        .iter()
+        .filter(|&&(_, c)| c < top)
+        .map(|&(cpu, _)| cpu)
+        .collect();
+    let prime = capacity.len() - rest.len();
+    (kinds.len() >= 3 && prime * 4 <= capacity.len()).then_some(rest)
+}
+
+/// Each CPU's capacity, as the kernel tells it; empty where it doesn't
+/// (CPUs that are all alike).
+fn cpu_capacity() -> Vec<(usize, u32)> {
+    (0..libc::CPU_SETSIZE as usize)
+        .filter_map(|cpu| {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+            let capacity = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
+            Some((cpu, capacity))
+        })
+        .collect()
+}
+
+/// The merge's threads, at a lower priority so the viewfinder keeps
+/// moving. `cool` (a burst's seconds of work) keeps them off the prime core
+/// where there is one ([`cooler_cpus`]); otherwise one core is left free.
+/// A single quad-Bayer still is done in about a second, runs no hotter
+/// for the prime core, and was a third slower without it.
+fn merge_pool(cool: bool) -> Result<rayon::ThreadPool> {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let cpus = cool.then(|| cooler_cpus(&cpu_capacity())).flatten();
+    let threads = match &cpus {
+        Some(cpus) => cpus.len(),
+        None => cores.saturating_sub(1),
+    };
     rayon::ThreadPoolBuilder::new()
-        .num_threads(cores.saturating_sub(1).max(1))
+        .num_threads(threads.max(1))
         .thread_name(|i| format!("omacam-merge-{i}"))
-        .start_handler(|_| {
+        .start_handler(move |_| {
             // SAFETY: setpriority takes no pointers; on Linux, who = 0
-            // with PRIO_PROCESS is the calling thread.
+            // with PRIO_PROCESS is the calling thread. The CPU set is a
+            // plain bit mask, zeroed before its bits are set, and pid 0
+            // is the calling thread.
             unsafe {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                if let Some(cpus) = &cpus {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    for &cpu in cpus {
+                        libc::CPU_SET(cpu, &mut set);
+                    }
+                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                }
             }
         })
         .build()
@@ -272,7 +325,7 @@ pub fn merge_burst(
     frames: Vec<omacam_core::controller::Picture>,
     hdr: bool,
 ) -> Result<omacam_core::controller::Picture> {
-    merge_pool()?.install(|| merge_burst_in_pool(frames, hdr))
+    merge_pool(true)?.install(|| merge_burst_in_pool(frames, hdr))
 }
 
 /// Where libcamera's simple pipeline looks for a sensor's tuning file, in
@@ -370,7 +423,7 @@ pub fn develop_quad_window(
     };
     // A Picture isn't Sync: only the raw bytes go to the threads.
     let (data, size, stride) = (&raw.data, raw.size, raw.stride as usize);
-    let developed = merge_pool().and_then(|pool| {
+    let developed = merge_pool(false).and_then(|pool| {
         pool.install(|| {
             let image = omacam_merge::develop_quad_bayer(
                 data,
@@ -537,6 +590,32 @@ fn picture_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_threads_keep_off_a_prime_core_only() {
+        let cpus = |kinds: &[(usize, u32)]| -> Vec<(usize, u32)> {
+            kinds
+                .iter()
+                .flat_map(|&(n, c)| std::iter::repeat_n(c, n))
+                .enumerate()
+                .collect()
+        };
+        // Four little, three middle, one prime: all but the prime one.
+        assert_eq!(
+            cooler_cpus(&cpus(&[(4, 250), (3, 800), (1, 1024)])),
+            Some((0..7).collect())
+        );
+        // Two prime cores of eight.
+        assert_eq!(
+            cooler_cpus(&cpus(&[(4, 250), (2, 800), (2, 1024)])),
+            Some((0..6).collect())
+        );
+        // Two halves: the fast half is most of the phone's speed.
+        assert_eq!(cooler_cpus(&cpus(&[(4, 400), (4, 1024)])), None);
+        // Alike, or a kernel that doesn't say.
+        assert_eq!(cooler_cpus(&cpus(&[(8, 1024)])), None);
+        assert_eq!(cooler_cpus(&[]), None);
+    }
 
     #[test]
     fn tuning_names_try_the_camera_first() {
