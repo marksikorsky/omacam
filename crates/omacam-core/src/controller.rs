@@ -234,6 +234,12 @@ pub struct Controller {
     /// The highest frame rate each camera's current mode allows (from the
     /// stream's start), by camera id.
     max_fps: std::collections::HashMap<String, f64>,
+    /// The share of its picture each camera's latest preview frame shows
+    /// ([`FrameMeta::crop`]), by camera id; absent for the whole picture.
+    frame_crop: std::collections::HashMap<String, (f64, f64)>,
+    /// The cropped stream (its generation) that was told to show its whole
+    /// mode: see [`Controller::sync_crop`].
+    crop_whole: Option<u64>,
 }
 
 impl Controller {
@@ -266,6 +272,8 @@ impl Controller {
             low_light: LowLight::default(),
             pro: false,
             max_fps: std::collections::HashMap::new(),
+            frame_crop: std::collections::HashMap::new(),
+            crop_whole: None,
         }
     }
 
@@ -444,8 +452,18 @@ impl Controller {
         let i = self.table.index_of(camera)?;
         let lens = self.table.get(i);
         let rotation = lens.upright_clockwise();
+        // A cropped frame (the middle of a larger mode) covers that much
+        // less of the picture.
+        let crop = match purpose {
+            Purpose::Preview => self.frame_crop.get(camera).copied(),
+            Purpose::Still => None,
+        }
+        .unwrap_or((1.0, 1.0));
         let coverage = match purpose {
-            Purpose::Preview => framing::upright_pair(lens.shown_coverage(), rotation),
+            Purpose::Preview => {
+                let (w, h) = lens.shown_coverage();
+                framing::upright_pair((w * crop.0, h * crop.1), rotation)
+            }
             Purpose::Still => (1.0, 1.0),
         };
         let mut t = Transform {
@@ -461,7 +479,9 @@ impl Controller {
             return Some(t);
         }
         let zoom = side.planner.zoom();
-        t.scale = (zoom / lens.zoom).max(1.0);
+        // Nor can a cropped frame show more than it holds: it stays at its
+        // full view until a wider frame comes.
+        t.scale = (zoom / lens.zoom).max(1.0 / crop.0.min(crop.1).clamp(1e-3, 1.0));
         let center = framing::view_center(zoom, &side.axes);
         t.center = framing::lens_center(center, lens.zoom, lens.axis, t.scale);
         Some(t)
@@ -487,7 +507,10 @@ impl Controller {
         let mut target = Target::new(lens_idx, purpose);
         target.camera = lens.id.clone();
         if purpose == Purpose::Preview {
-            target.size = self.zoomed_preview_mode(lens_idx).or(lens.preview);
+            let mode = self.zoomed_preview_mode(lens_idx);
+            let window = mode.and_then(|m| self.zoom_window(lens_idx, m));
+            target.size = window.or(mode).or(lens.preview);
+            target.crop_of = window.and(mode);
         }
         let settings = self.exposure.effective(&lens.caps);
         target.controls.af_continuous = lens.autofocus && settings.lens.is_auto();
@@ -541,9 +564,9 @@ impl Controller {
             return false;
         };
         wanted.purpose == Purpose::Preview
-            && self
-                .target(Purpose::Preview)
-                .is_some_and(|t| t.camera == wanted.camera && t.size != wanted.size)
+            && self.target(Purpose::Preview).is_some_and(|t| {
+                t.camera == wanted.camera && (t.size != wanted.size || t.crop_of != wanted.crop_of)
+            })
     }
 
     /// The lens's `zoom_preview` if the current zoom asks for it.
@@ -559,6 +582,66 @@ impl Controller {
         (zoom / lens.zoom >= lens.zoom_preview_from - 1e-9).then_some(size)
     }
 
+    /// The middle of a lens's `zoom_preview` mode that a zoomed view needs:
+    /// `1 / zoom_preview_from` of it each way, which is all the view shows
+    /// from that zoom on. The camera is asked for these pixels alone, so a
+    /// 2x view of a 12 MP mode costs 3 MP a frame and not 12.
+    ///
+    /// None where the view doesn't stay in the middle of the frame: with
+    /// lenses whose axes are off center it slides toward the next lens's.
+    fn zoom_window(&self, lens_idx: usize, mode: Size) -> Option<Size> {
+        let lens = self.table.get(lens_idx);
+        let centered = |a: (f64, f64)| (a.0 - 0.5).abs() < 1e-9 && (a.1 - 0.5).abs() < 1e-9;
+        if !self.side()?.axes.iter().all(|&(_, a)| centered(a)) {
+            return None;
+        }
+        let part = |v: u32| (f64::from(v) / lens.zoom_preview_from).floor() as u32 & !1;
+        let window = Size::new(part(mode.width), part(mode.height));
+        (window.width >= 2 && window.height >= 2 && window != mode).then_some(window)
+    }
+
+    /// A cropped zoom stream shows the middle of its mode, which is all a
+    /// view at or past `zoom_preview_from` needs. A pinch that goes under
+    /// that while the stream runs gets the whole mode instead, scaled to
+    /// the stream's size, until the stream changes when the pinch ends.
+    fn sync_crop(&mut self, out: &mut Vec<Output>) {
+        if self.switch.is_switching() {
+            return;
+        }
+        let Some((generation, target)) = self.switch.streaming() else {
+            return;
+        };
+        let (Some(mode), Some(size)) = (target.crop_of, target.size) else {
+            return;
+        };
+        let Some(lens) = self.table.lenses().get(target.lens) else {
+            return;
+        };
+        let Some(zoom) = self.side().map(|s| s.planner.zoom()) else {
+            return;
+        };
+        let whole = zoom / lens.zoom < lens.zoom_preview_from - 1e-9;
+        if whole == (self.crop_whole == Some(generation)) {
+            return;
+        }
+        self.crop_whole = whole.then_some(generation);
+        let share = |part: u32, all: u32| f64::from(part) / f64::from(all.max(1));
+        let crop = match whole {
+            true => (1.0, 1.0),
+            false => (
+                share(size.width, mode.width),
+                share(size.height, mode.height),
+            ),
+        };
+        out.push(Output::Backend(Command::SetControls {
+            generation,
+            controls: crate::backend::Controls {
+                crop: Some(crop),
+                ..Default::default()
+            },
+        }));
+    }
+
     fn command(&self, action: Action) -> Command {
         match action {
             Action::Start { generation, target } => {
@@ -568,9 +651,12 @@ impl Controller {
                         purpose: Purpose::Preview,
                         size: target.size.or(lens.preview),
                         buffers: self.opts.preview_buffers,
-                        fallbacks: Vec::new(),
+                        // A camera that can't crop shows the whole of the
+                        // larger mode, as a zoomed view did before.
+                        fallbacks: target.crop_of.into_iter().collect(),
                         raw: false,
                         raw_required: false,
+                        crop_of: target.crop_of,
                     },
                     Purpose::Still => {
                         let base = lens.still.or(lens.preview);
@@ -595,6 +681,7 @@ impl Controller {
                             // Without its raw frame a quad-Bayer mode
                             // gives a gray picture: the plain still then.
                             raw_required: lens.zoom_still_quad_bayer && size == lens.zoom_still,
+                            crop_of: None,
                         }
                     }
                 };
@@ -670,6 +757,7 @@ impl Controller {
         if changed.is_some() || (source == ZoomSource::Preset && self.preview_mode_changes()) {
             self.request_preview(now, &mut out);
         }
+        self.sync_crop(&mut out);
         out
     }
 
@@ -680,6 +768,7 @@ impl Controller {
         if changed.is_some() || self.preview_mode_changes() {
             self.request_preview(now, &mut out);
         }
+        self.sync_crop(&mut out);
         out
     }
 
@@ -1191,6 +1280,7 @@ impl Controller {
         } else if self.side_mut().and_then(|s| s.planner.tick(now)).is_some() {
             self.request_preview(now, &mut out);
         }
+        self.sync_crop(&mut out);
         if self.focus.tick(now) == focus::Action::ResumeContinuous {
             if let Some((generation, target)) = self.switch.streaming() {
                 let af = self
@@ -1330,6 +1420,12 @@ impl Controller {
         }
         match purpose {
             Purpose::Preview => {
+                match frame.meta.crop {
+                    Some(c) => self.frame_crop.insert(frame.camera.clone(), c),
+                    None => self.frame_crop.remove(&frame.camera),
+                };
+                // The zoom may have moved while this stream started.
+                self.sync_crop(out);
                 self.focus.on_meta(&frame.meta, now);
                 self.judge_light(lens_idx, &frame.meta, now, out);
                 self.last_meta = Some((lens_idx, frame.meta.clone()));
@@ -2258,19 +2354,17 @@ preview = [2016, 1512]
         }
     }
 
-    fn preview_size(out: &[Output]) -> (u64, Option<Size>) {
+    fn preview_stream(out: &[Output]) -> (u64, StreamRequest) {
         match commands(out).as_slice() {
             [Command::Start {
                 generation, stream, ..
-            }] if stream.purpose == Purpose::Preview => (*generation, stream.size),
+            }] if stream.purpose == Purpose::Preview => (*generation, stream.clone()),
             other => panic!("expected one preview start, got {other:?}"),
         }
     }
 
-    #[test]
-    fn a_zoomed_view_streams_the_larger_preview_mode() {
-        let now = Instant::now();
-        let spec = TableSpec::parse(
+    fn zoom_preview_spec(extra: &str) -> TableSpec {
+        TableSpec::parse(&format!(
             r#"
 max_zoom = 15.0
 [[lens]]
@@ -2279,41 +2373,138 @@ id = "main"
 zoom = 1.0
 preview = [2032, 1536]
 zoom_preview = [4080, 3072]
+{extra}
 [[lens]]
 role = "tele"
 id = "tele"
 zoom = 4.78
 preview = [2016, 1512]
-"#,
-        )
-        .unwrap();
+"#
+        ))
+        .unwrap()
+    }
+
+    /// A frame of a cropped stream: `share` of its mode's picture.
+    fn cropped_frame(generation: u64, camera: &str, share: Option<(f64, f64)>) -> Event {
+        let mut e = frame(generation, camera, 10_000);
+        if let Event::Frame(f) = &mut e {
+            f.meta.crop = share;
+        }
+        e
+    }
+
+    #[test]
+    fn a_zoomed_view_streams_the_middle_of_the_larger_preview_mode() {
+        let now = Instant::now();
+        let spec = zoom_preview_spec("zoom_preview_from = 2.0");
         let mut c = Controller::new(&spec, &cameras(), Options::default());
         open(&mut c, now);
-        // Under 1.5x the binned preview keeps streaming.
-        assert!(commands(&c.set_zoom(1.4, ZoomSource::Preset, now)).is_empty());
-        let (g, size) = preview_size(&c.set_zoom(2.0, ZoomSource::Preset, now));
-        assert_eq!(size, Some(Size::new(4080, 3072)));
+        // Under 2x the binned preview keeps streaming.
+        assert!(commands(&c.set_zoom(1.9, ZoomSource::Preset, now)).is_empty());
+        // From 2x: the larger mode's middle half, which is all a 2x view
+        // shows, and the whole mode where the camera can't crop.
+        let (g, stream) = preview_stream(&c.set_zoom(2.0, ZoomSource::Preset, now));
+        assert_eq!(stream.size, Some(Size::new(2040, 1536)));
+        assert_eq!(stream.crop_of, Some(Size::new(4080, 3072)));
+        assert_eq!(stream.fallbacks, vec![Size::new(4080, 3072)]);
+        assert!(!stream.raw, "its raw frames aren't for reading");
         c.on_event(started(g, "main"), now);
-        c.on_event(frame(g, "main", 10_000), now);
-        // Within the zoomed range: the same stream.
+        c.on_event(cropped_frame(g, "main", Some((0.5, 0.5))), now);
+        // The frame holds half the picture each way, so at 2x it is shown
+        // whole: the same view as the whole mode at scale 2.
+        let t = c.transform("main").unwrap();
+        assert_eq!(t.scale, 2.0);
+        assert_eq!(t.coverage, (0.5, 0.5));
+        assert_eq!(
+            framing::view_to_upright(0.0, 0.0, &t),
+            (0.0, 0.0),
+            "the view's corner is the frame's"
+        );
+        // Within the zoomed range: the same stream, the same crop.
         assert!(commands(&c.set_zoom(3.0, ZoomSource::Preset, now)).is_empty());
-        // Video keeps its frame rate in the binned mode.
-        let (g, size) = preview_size(&c.set_mode(Mode::Video));
-        assert_eq!(size, Some(Size::new(2032, 1536)));
+        assert_eq!(c.transform("main").unwrap().scale, 3.0);
+        // Video keeps its frame rate in the binned mode, uncropped.
+        let (g, stream) = preview_stream(&c.set_mode(Mode::Video));
+        assert_eq!(stream.size, Some(Size::new(2032, 1536)));
+        assert_eq!(stream.crop_of, None);
+        assert!(stream.fallbacks.is_empty());
+        // Until its first frame the cropped one stays, and can't show
+        // more than it holds.
         c.on_event(started(g, "main"), now);
         c.on_event(frame(g, "main", 10_000), now);
-        let (g, size) = preview_size(&c.set_mode(Mode::Photo));
-        assert_eq!(size, Some(Size::new(4080, 3072)));
+        assert_eq!(c.transform("main").unwrap().coverage, (1.0, 1.0));
+        let (g, stream) = preview_stream(&c.set_mode(Mode::Photo));
+        assert_eq!(stream.crop_of, Some(Size::new(4080, 3072)));
+        c.on_event(started(g, "main"), now);
+        c.on_event(cropped_frame(g, "main", Some((0.5, 0.5))), now);
+        let (g, stream) = preview_stream(&c.set_zoom(1.0, ZoomSource::Preset, now));
+        assert_eq!(stream.size, Some(Size::new(2032, 1536)));
+        // The last cropped frame holds at its full view (2x) meanwhile.
+        assert_eq!(c.transform("main").unwrap().scale, 2.0);
         c.on_event(started(g, "main"), now);
         c.on_event(frame(g, "main", 10_000), now);
-        let (g, size) = preview_size(&c.set_zoom(1.0, ZoomSource::Preset, now));
-        assert_eq!(size, Some(Size::new(2032, 1536)));
-        c.on_event(started(g, "main"), now);
-        c.on_event(frame(g, "main", 10_000), now);
-        // A pinch past 1.5x switches once it ends.
+        assert_eq!(c.transform("main").unwrap().scale, 1.0);
+        // A pinch past 2x switches once it ends.
         assert!(commands(&c.set_zoom(2.5, ZoomSource::Gesture, now)).is_empty());
-        let (_, size) = preview_size(&c.zoom_released(now));
-        assert_eq!(size, Some(Size::new(4080, 3072)));
+        let (_, stream) = preview_stream(&c.zoom_released(now));
+        assert_eq!(stream.size, Some(Size::new(2040, 1536)));
+    }
+
+    #[test]
+    fn a_pinch_under_the_cropped_range_gets_the_whole_mode_until_it_ends() {
+        let now = Instant::now();
+        let spec = zoom_preview_spec("zoom_preview_from = 2.0");
+        let mut c = Controller::new(&spec, &cameras(), Options::default());
+        open(&mut c, now);
+        let (g, _) = preview_stream(&c.set_zoom(2.0, ZoomSource::Preset, now));
+        c.on_event(started(g, "main"), now);
+        c.on_event(cropped_frame(g, "main", Some((0.5, 0.5))), now);
+        let crop_sent = |out: &[Output]| match commands(out).as_slice() {
+            [Command::SetControls {
+                generation,
+                controls,
+            }] => {
+                assert_eq!(*generation, g);
+                controls.crop
+            }
+            [] => None,
+            other => panic!("expected at most a crop change, got {other:?}"),
+        };
+        // Pinching out under 2x: the stream is asked for its whole mode,
+        // once.
+        assert_eq!(
+            crop_sent(&c.set_zoom(1.6, ZoomSource::Gesture, now)),
+            Some((1.0, 1.0))
+        );
+        assert_eq!(crop_sent(&c.set_zoom(1.5, ZoomSource::Gesture, now)), None);
+        // The frames in flight are still cropped: they hold at 2x.
+        assert_eq!(c.transform("main").unwrap().scale, 2.0);
+        // Then the whole picture comes, and the view follows the pinch.
+        c.on_event(cropped_frame(g, "main", None), now);
+        let t = c.transform("main").unwrap();
+        assert_eq!((t.scale, t.coverage), (1.5, (1.0, 1.0)));
+        // Back over 2x within the same pinch: the middle again.
+        assert_eq!(
+            crop_sent(&c.set_zoom(2.4, ZoomSource::Gesture, now)),
+            Some((0.5, 0.5))
+        );
+        assert!(
+            commands(&c.zoom_released(now)).is_empty(),
+            "the same stream"
+        );
+    }
+
+    #[test]
+    fn lenses_with_their_own_axes_keep_the_whole_zoom_preview_mode() {
+        // The view slides from the main camera's axis toward the tele's,
+        // so it doesn't stay in the middle of the frame.
+        let now = Instant::now();
+        let spec = zoom_preview_spec("axis = [0.52, 0.5]");
+        let mut c = Controller::new(&spec, &cameras(), Options::default());
+        open(&mut c, now);
+        let (_, stream) = preview_stream(&c.set_zoom(2.0, ZoomSource::Preset, now));
+        assert_eq!(stream.size, Some(Size::new(4080, 3072)));
+        assert_eq!(stream.crop_of, None);
     }
 
     #[test]

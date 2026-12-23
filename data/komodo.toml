@@ -29,9 +29,11 @@ autofocus = true
 # quad Bayer: 2x and past are cropped from it.
 zoom_still = [8160, 6144]
 zoom_still_quad_bayer = true
-# The binned preview runs at 30 fps; from 1.5x the 12 MP mode (about
-# 19 fps), so a 2x or 3x view isn't a few real pixels stretched.
+# From 2x the 12 MP mode, so a 2x or 3x view isn't a few real pixels of
+# the binned preview stretched. Its middle half is all a 2x view shows:
+# the whole 12 MP frame heated the phone from 50 to 70 C in half a minute.
 zoom_preview = [4072, 3072]
+zoom_preview_from = 2.0
 
 [[lens]]
 role = "ultrawide"

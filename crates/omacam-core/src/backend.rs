@@ -283,6 +283,11 @@ pub struct StreamRequest {
     /// ISP can't debayer): where the camera gives no raw stream beside it,
     /// go on to `fallbacks` instead of taking the processed frames alone.
     pub raw_required: bool,
+    /// Show the middle of this larger sensor mode: `size` of its pixels,
+    /// one for one, where the camera can crop (libcamera's ScalerCrop).
+    /// The frames then say what they show ([`FrameMeta::crop`]). Where it
+    /// can't, the stream goes on to `fallbacks`.
+    pub crop_of: Option<Size>,
 }
 
 /// Autofocus states, as libcamera reports them.
@@ -318,6 +323,11 @@ pub struct Controls {
     /// FrameDurationLimits, both ends: a fixed frame rate (16 667 us is
     /// 60 fps). None leaves the camera's.
     pub frame_duration_us: Option<i64>,
+    /// The share of its mode's picture a cropped stream
+    /// ([`StreamRequest::crop_of`]) shows from now on, about the middle
+    /// (width, height): (1, 1) for the whole mode, scaled to the stream's
+    /// size.
+    pub crop: Option<(f64, f64)>,
 }
 
 impl Controls {
@@ -345,6 +355,7 @@ impl Controls {
                 self.af_window
             }),
             frame_duration_us: newer.frame_duration_us.or(self.frame_duration_us),
+            crop: newer.crop.or(self.crop),
         }
     }
 }
@@ -387,6 +398,10 @@ pub struct FrameMeta {
     pub af_state: Option<AfState>,
     pub lens_position: Option<f32>,
     pub ae_state: Option<AeState>,
+    /// The share of its mode's picture this frame shows, about the middle
+    /// (width, height; frame axes), when the camera cropped it. None for
+    /// the whole picture.
+    pub crop: Option<(f64, f64)>,
 }
 
 /// Auto-exposure states, as libcamera reports them.

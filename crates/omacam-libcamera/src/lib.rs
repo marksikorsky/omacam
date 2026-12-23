@@ -70,6 +70,10 @@ const RAW_FORMATS: [(PixelFormat, (u8, u8)); 4] = [
 const EINVAL: i32 = 22;
 /// The [`StartError::step`] of a size that needs a raw stream and got none.
 const NO_RAW_STREAM: &str = "raw stream beside the processed one";
+/// The start step that fails when a stream that is the middle of a larger
+/// mode ([`StreamRequest::crop_of`]) can't be had: no raw stream to hold the
+/// sensor in that mode, or a libcamera whose ISP takes no ScalerCrop.
+const NO_CROP: &str = "crop of a larger mode";
 const ENOMEM: i32 = 12;
 
 /// A failed start, and the step that failed.
@@ -91,7 +95,7 @@ const POLL_CAMERAS: Duration = Duration::from_secs(2);
 const LENT_WAIT: Duration = Duration::from_millis(300);
 
 enum Msg {
-    Cmd(Command),
+    Cmd(Box<Command>),
     /// libcamera added or removed a camera (`removed`: its id).
     CamerasChanged {
         removed: Option<String>,
@@ -125,7 +129,7 @@ impl LibcameraBackend {
 
 impl Backend for LibcameraBackend {
     fn send(&self, command: Command) {
-        let _ = self.tx.send(Msg::Cmd(command));
+        let _ = self.tx.send(Msg::Cmd(Box::new(command)));
     }
 }
 
@@ -169,6 +173,8 @@ struct Active {
     raw: Option<RawStream>,
     /// The sensor's model, for the raw frames' tuning file.
     sensor_model: Option<String>,
+    /// A stream that shows the middle of a larger mode.
+    crop: Option<Crop>,
     _alloc: FrameBufferAllocator,
 }
 
@@ -177,6 +183,44 @@ struct RawStream {
     size: Size,
     stride: u32,
     first_red: (u8, u8),
+    /// Hand the raw frames on. Off for a raw stream that is only there to
+    /// hold the sensor in its mode (a cropped stream's).
+    read: bool,
+}
+
+/// ScalerCrop for a stream that shows the middle of a larger mode.
+struct Crop {
+    /// The whole mode: the control's largest value.
+    max: Rectangle,
+    /// What goes on every request.
+    now: Rectangle,
+}
+
+impl Crop {
+    /// `share` of the whole mode (width, height) about its middle.
+    fn middle(max: Rectangle, share: (f64, f64)) -> Rectangle {
+        let part =
+            |all: u32, s: f64| ((f64::from(all) * s.clamp(0.0, 1.0)).round() as u32).min(all);
+        let (width, height) = (part(max.width, share.0), part(max.height, share.1));
+        Rectangle {
+            x: max.x + ((max.width - width) / 2) as i32,
+            y: max.y + ((max.height - height) / 2) as i32,
+            width,
+            height,
+        }
+    }
+
+    /// The share of the whole mode a frame made with `crop` shows; None for
+    /// all of it.
+    fn share(&self, crop: &Rectangle) -> Option<(f64, f64)> {
+        let s = |part: u32, all: u32| f64::from(part) / f64::from(all.max(1));
+        let share = (
+            s(crop.width, self.max.width),
+            s(crop.height, self.max.height),
+        );
+        // The whole mode cut to the stream's shape is still the whole mode.
+        (share.0 < 0.99 || share.1 < 0.99).then_some(share)
+    }
 }
 
 struct Worker {
@@ -244,7 +288,7 @@ impl Worker {
                     }
                     self.announce_cameras();
                 }
-                Msg::Cmd(cmd) => self.command(cmd, &rx),
+                Msg::Cmd(cmd) => self.command(*cmd, &rx),
                 Msg::Completed(req) => self.completed(req),
                 Msg::Release { generation, cookie } => self.release(generation, cookie),
             }
@@ -438,11 +482,19 @@ impl Worker {
             attempts.push((req.size, 1));
         }
         for &f in &req.fallbacks {
-            attempts.push((Some(f), req.buffers.min(2)));
+            // A still settles for fewer buffers along with the size; a
+            // preview that can't be cropped keeps its own.
+            let buffers = match req.purpose {
+                Purpose::Preview => req.buffers,
+                Purpose::Still => req.buffers.min(2),
+            };
+            attempts.push((Some(f), buffers));
         }
         let mut last = None;
-        // A size that had no raw stream it needs isn't tried again.
+        // A size that had no raw stream it needs, or that the camera can't
+        // crop, isn't tried again.
         let mut no_raw_at = None;
+        let mut no_crop = false;
         for (i, &(size, buffers)) in attempts.iter().enumerate() {
             if no_raw_at == Some(size) {
                 continue;
@@ -461,6 +513,8 @@ impl Worker {
                 Ok(()) => {
                     let got = self.active.as_ref().map(|a| a.size);
                     let note = match (size == req.size, got) {
+                        // Not the user's concern: the view is the same.
+                        (false, Some(_)) if no_crop => None,
                         (false, Some(g)) if no_raw_at.is_some() => Some(format!(
                             "The camera gives no raw frames in the full mode: used {g} instead"
                         )),
@@ -481,10 +535,12 @@ impl Worker {
                         attempt = i + 1,
                         "start failed"
                     );
-                    if e.step == NO_RAW_STREAM {
+                    if e.step == NO_RAW_STREAM || e.step == NO_CROP {
                         no_raw_at = Some(size);
                     }
-                    let retry = e.is_out_of_memory() || req.purpose == Purpose::Still;
+                    no_crop |= e.step == NO_CROP;
+                    let retry =
+                        e.is_out_of_memory() || req.purpose == Purpose::Still || e.step == NO_CROP;
                     if i == 0 && e.is_out_of_memory() {
                         // Let go of everything libcamera holds, then retry.
                         self.manager = None;
@@ -527,37 +583,32 @@ impl Worker {
             error: io::Error::other("no raw stream beside this mode"),
         };
         let mut want_raw = req.raw && (!req.raw_required || raw_only);
-        let (mut cfgs, status, raw_layout) = loop {
-            let roles: &[StreamRole] = if want_raw {
-                &[StreamRole::ViewFinder, StreamRole::Raw]
-            } else {
-                &[StreamRole::ViewFinder]
-            };
-            let Some(mut cfgs) = cam.generate_configuration(roles) else {
-                if want_raw && raw_only {
-                    return Err(no_raw());
-                }
-                if want_raw {
-                    want_raw = false;
-                    continue;
-                }
-                return Err(at("generate configuration")(io::Error::other(
-                    "no configuration",
-                )));
-            };
+        // The middle of a larger mode: the processed stream at the middle's
+        // size, cropped by the ISP, beside a raw stream of the mode's size.
+        // The sensor mode follows the largest stream, so the raw stream is
+        // what holds it in the larger mode; its frames aren't read.
+        let crop_of = req
+            .crop_of
+            .filter(|_| size_wanted.is_some() && size_wanted == req.size);
+        let no_crop = |why: &str| StartError {
+            step: NO_CROP,
+            error: io::Error::other(why.to_string()),
+        };
+        let (mut cfgs, status, raw_layout) = if let (Some(mode), Some(size)) =
+            (crop_of, size_wanted)
+        {
+            let mut cfgs = cam
+                .generate_configuration(&[StreamRole::ViewFinder, StreamRole::Raw])
+                .ok_or_else(|| no_crop("no raw stream beside the processed one"))?;
             {
                 let mut sc = cfgs.get_mut(0).expect("one stream");
                 sc.set_pixel_format(XRGB8888);
-                if let Some(s) = size_wanted {
-                    sc.set_size(LcSize::new(s.width, s.height));
-                }
+                sc.set_size(LcSize::new(size.width, size.height));
                 sc.set_buffer_count(buffers.max(1));
             }
-            if want_raw {
+            {
                 let mut rc = cfgs.get_mut(1).expect("a raw stream");
-                if let Some(s) = size_wanted {
-                    rc.set_size(LcSize::new(s.width, s.height));
-                }
+                rc.set_size(LcSize::new(mode.width, mode.height));
                 rc.set_buffer_count(buffers.max(1));
             }
             let status = cfgs.validate();
@@ -565,30 +616,90 @@ impl Worker {
                 generation,
                 camera,
                 purpose = ?req.purpose,
-                asked = %size_wanted.map(|s| s.to_string()).unwrap_or_else(|| "default".into()),
+                asked = %size,
+                crop_of = %mode,
                 buffers,
-                raw = want_raw,
                 status = ?status,
                 config = %cfgs.to_string_repr(),
                 "configuration validated"
             );
-            if !want_raw {
-                break (cfgs, status, None);
+            let got = cfgs.get(0).map(|sc| sc.get_size());
+            let raw = cfgs.get(1).map(|rc| (rc.get_size(), rc.get_stride()));
+            let fits = got.is_some_and(|g| g.width == size.width && g.height == size.height)
+                && raw.is_some_and(|(r, _)| r.width >= mode.width && r.height >= mode.height);
+            if status.is_invalid() || !fits {
+                return Err(no_crop("the configuration doesn't hold both streams"));
             }
-            let layout = (!status.is_invalid()).then(|| raw_layout(&cfgs)).flatten();
-            if layout.is_none() && raw_only {
-                return Err(no_raw());
-            }
-            if layout.is_none() {
-                tracing::warn!(
+            let (r, stride) = raw.expect("checked");
+            (
+                cfgs,
+                status,
+                Some((Size::new(r.width, r.height), stride, (0, 0))),
+            )
+        } else {
+            loop {
+                let roles: &[StreamRole] = if want_raw {
+                    &[StreamRole::ViewFinder, StreamRole::Raw]
+                } else {
+                    &[StreamRole::ViewFinder]
+                };
+                let Some(mut cfgs) = cam.generate_configuration(roles) else {
+                    if want_raw && raw_only {
+                        return Err(no_raw());
+                    }
+                    if want_raw {
+                        want_raw = false;
+                        continue;
+                    }
+                    return Err(at("generate configuration")(io::Error::other(
+                        "no configuration",
+                    )));
+                };
+                {
+                    let mut sc = cfgs.get_mut(0).expect("one stream");
+                    sc.set_pixel_format(XRGB8888);
+                    if let Some(s) = size_wanted {
+                        sc.set_size(LcSize::new(s.width, s.height));
+                    }
+                    sc.set_buffer_count(buffers.max(1));
+                }
+                if want_raw {
+                    let mut rc = cfgs.get_mut(1).expect("a raw stream");
+                    if let Some(s) = size_wanted {
+                        rc.set_size(LcSize::new(s.width, s.height));
+                    }
+                    rc.set_buffer_count(buffers.max(1));
+                }
+                let status = cfgs.validate();
+                tracing::info!(
+                    generation,
+                    camera,
+                    purpose = ?req.purpose,
+                    asked = %size_wanted.map(|s| s.to_string()).unwrap_or_else(|| "default".into()),
+                    buffers,
+                    raw = want_raw,
+                    status = ?status,
+                    config = %cfgs.to_string_repr(),
+                    "configuration validated"
+                );
+                if !want_raw {
+                    break (cfgs, status, None);
+                }
+                let layout = (!status.is_invalid()).then(|| raw_layout(&cfgs)).flatten();
+                if layout.is_none() && raw_only {
+                    return Err(no_raw());
+                }
+                if layout.is_none() {
+                    tracing::warn!(
                     generation,
                     camera,
                     "no raw stream to match the processed one: bursts merge the processed frames"
                 );
-                want_raw = false;
-                continue;
+                    want_raw = false;
+                    continue;
+                }
+                break (cfgs, status, layout);
             }
-            break (cfgs, status, layout);
         };
         if status.is_invalid() {
             return Err(at("validate")(io::Error::from_raw_os_error(EINVAL)));
@@ -624,6 +735,34 @@ impl Worker {
         .filter(|&us| us > 0.0)
         .map(|us| 1e6 / us);
         tracing::info!(generation, camera, ?max_fps, "frame rate");
+        // The crop: the mode's middle, as many of its pixels as the stream
+        // has. The control's largest value is the whole mode.
+        let crop = match crop_of {
+            Some(_) => {
+                let max = cam
+                    .controls()
+                    .find(<controls::ScalerCrop as ControlEntry>::ID)
+                    .ok()
+                    .and_then(|info| match info.max() {
+                        ControlValue::Rectangle(r) => r.first().copied(),
+                        _ => None,
+                    })
+                    .filter(|r| r.width > 0 && r.height > 0)
+                    .ok_or_else(|| no_crop("the camera takes no ScalerCrop"))?;
+                let (raw_size, _, _) = raw_layout.expect("a cropped stream has its raw stream");
+                let share = |part: u32, all: u32| f64::from(part) / f64::from(all.max(1));
+                let now = Crop::middle(
+                    max,
+                    (
+                        share(size.width, raw_size.width),
+                        share(size.height, raw_size.height),
+                    ),
+                );
+                tracing::info!(generation, camera, ?max, crop = ?now, "cropped stream");
+                Some(Crop { max, now })
+            }
+            None => None,
+        };
         let stream = cfgs
             .get(0)
             .and_then(|sc| sc.stream())
@@ -636,6 +775,7 @@ impl Worker {
                 size,
                 stride,
                 first_red,
+                read: crop.is_none(),
             }),
             None => None,
         };
@@ -682,6 +822,9 @@ impl Worker {
                 r.add_buffer(&rs.stream, map(rfb)?)
                     .map_err(at("add raw buffer"))?;
             }
+            if let Some(c) = &crop {
+                let _ = r.controls_mut().set(controls::ScalerCrop(c.now));
+            }
             requests.push(r);
         }
 
@@ -712,6 +855,9 @@ impl Worker {
             let _ = start_controls.set(controls::AfMode::Manual);
             let _ = start_controls.set(controls::LensPosition(p));
         }
+        if let Some(c) = &crop {
+            let _ = start_controls.set(controls::ScalerCrop(c.now));
+        }
         cam.start(Some(&start_controls)).map_err(at("start"))?;
 
         let sensor_model = cam
@@ -740,6 +886,7 @@ impl Worker {
             max_fps,
             raw,
             sensor_model,
+            crop,
             _alloc: alloc,
         };
         for r in requests {
@@ -764,7 +911,13 @@ impl Worker {
         };
         req.reuse(ReuseFlag::REUSE_BUFFERS);
         if let Some(c) = a.pending_controls.take() {
+            if let (Some(share), Some(crop)) = (c.crop, a.crop.as_mut()) {
+                crop.now = Crop::middle(crop.max, share);
+            }
             set_controls(req.controls_mut(), &c, hints, a.awb_modes);
+        }
+        if let Some(c) = &a.crop {
+            let _ = req.controls_mut().set(controls::ScalerCrop(c.now));
         }
         if let Err((req, e)) = a.cam.queue_request(req) {
             tracing::warn!(error = %e, "requeue failed");
@@ -789,8 +942,12 @@ impl Worker {
             self.requeue(req);
             return;
         }
-        let meta = frame_meta(&req);
-        let raw = a.raw.as_ref().and_then(|r| {
+        let mut meta = frame_meta(&req);
+        meta.crop = a.crop.as_ref().and_then(|c| {
+            let used = req.metadata().get::<controls::ScalerCrop>().ok()?;
+            c.share(&used.0)
+        });
+        let raw = a.raw.as_ref().filter(|r| r.read).and_then(|r| {
             let fb = req.buffer::<MappedBuffer>(&r.stream)?;
             let ok = fb
                 .metadata()
@@ -1158,5 +1315,6 @@ fn frame_meta(req: &Request) -> FrameMeta {
             controls::AeState::Searching => AeState::Searching,
             controls::AeState::Converged => AeState::Converged,
         }),
+        crop: None,
     }
 }

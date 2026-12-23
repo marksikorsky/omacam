@@ -27,9 +27,14 @@
 # zoom_preview: a larger preview mode for a zoomed view, [w, h]. From
 #   zoom_preview_from (default 1.5) times the lens's own view the preview
 #   streams in it, so a 2x or 3x view isn't a few pixels of a binned
-#   preview stretched over the screen; it usually runs at a lower frame
-#   rate. A preset switches modes at once, a pinch when it ends, and video
-#   keeps the preview mode.
+#   preview stretched over the screen. A preset switches modes at once, a
+#   pinch when it ends, and video keeps the preview mode.
+#   Only the middle of the mode is asked of the camera, 1 / zoom_preview_from
+#   of it each way: that is all the view shows from there on, and the
+#   whole mode would cost the ISP and the phone's heat four times a 2x
+#   view's pixels. This needs a libcamera whose software ISP takes
+#   ScalerCrop; another streams the whole mode. So does a table whose
+#   lenses have their own `axis`, where the view leaves the middle.
 # true_framing: draw a preview that covers less than the lens's whole view
 #   at its true size inside it, so every lens frames the scene alike (with
 #   empty bands where the preview doesn't reach). Off by default: such a

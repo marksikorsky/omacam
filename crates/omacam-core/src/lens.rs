@@ -58,7 +58,8 @@ pub struct Lens {
     /// A larger preview mode for a zoomed view (`zoom_preview` in the
     /// table): a binned preview cropped 2x or 3x shows few real pixels
     /// stretched over the screen. Streams at or past `zoom_preview_from`
-    /// times this lens's own field of view, at a lower frame rate.
+    /// times this lens's own field of view: its middle alone where the
+    /// camera can crop, since that is all such a view shows.
     pub zoom_preview: Option<Size>,
     /// This lens's zoom (1 = its whole view) from which `zoom_preview` is used.
     pub zoom_preview_from: f64,

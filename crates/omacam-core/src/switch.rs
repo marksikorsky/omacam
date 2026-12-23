@@ -27,6 +27,10 @@ pub struct Target {
     /// The stream size asked for, where the purpose alone doesn't fix it
     /// (a zoomed preview's larger mode). Another size is another stream.
     pub size: Option<crate::backend::Size>,
+    /// The larger sensor mode `size` is the middle of
+    /// ([`crate::backend::StreamRequest::crop_of`]). Another mode is
+    /// another stream.
+    pub crop_of: Option<crate::backend::Size>,
     /// Start values (exposure hints, autofocus mode). Not part of identity.
     pub controls: Controls,
 }
@@ -38,12 +42,16 @@ impl Target {
             camera: format!("lens{lens}"),
             purpose,
             size: None,
+            crop_of: None,
             controls: Controls::default(),
         }
     }
 
     fn same_stream(&self, other: &Target) -> bool {
-        self.camera == other.camera && self.purpose == other.purpose && self.size == other.size
+        self.camera == other.camera
+            && self.purpose == other.purpose
+            && self.size == other.size
+            && self.crop_of == other.crop_of
     }
 }
 
