@@ -24,6 +24,12 @@
 #   zoom_still_quad_bayer = true: that mode reads the sensor's 2x2 groups
 #   of same-color pixels as they sit; the photo is developed from its raw
 #   frame (remosaiced, then finished as the ISP would).
+# zoom_preview: a larger preview mode for a zoomed view, [w, h]. From
+#   zoom_preview_from (default 1.5) times the lens's own view the preview
+#   streams in it, so a 2x or 3x view isn't a few pixels of a binned
+#   preview stretched over the screen; it usually runs at a lower frame
+#   rate. A preset switches modes at once, a pinch when it ends, and video
+#   keeps the preview mode.
 # true_framing: draw a preview that covers less than the lens's whole view
 #   at its true size inside it, so every lens frames the scene alike (with
 #   empty bands where the preview doesn't reach). Off by default: such a

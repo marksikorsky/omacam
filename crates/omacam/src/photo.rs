@@ -283,8 +283,9 @@ const TUNING_DIRS: [&str; 2] = [
 ];
 
 /// The tuning files libcamera's simple pipeline tries for a camera, in
-/// order (Omamobile's patch 0060): the model and the last two components
-/// of the camera's id, its bus and address, then the model alone.
+/// order (Omamobile's libcamera looks for a camera's own tuning file
+/// first): the model and the last two components of the camera's id, its
+/// bus and address, then the model alone.
 fn tuning_names(model: &str, id: &str) -> Vec<String> {
     let parts: Vec<&str> = id.rsplit('/').take(2).collect();
     let mut names = Vec::new();
