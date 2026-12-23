@@ -720,9 +720,19 @@ impl Recorder {
             None => result = Err(Error::Pipeline("the file wasn't finished in 10 s".into())),
         }
         inner.pipeline.set_state(gst::State::Null)?;
-        // EOS also succeeds when the queues dropped every frame. Keep a
-        // partial file for recovery, but never tag it or offer it as saved.
+        // EOS also succeeds when the queues dropped every frame. A file
+        // without a video frame has nothing to recover (at most a moment
+        // of sound): remove it, and never tag it or offer it as saved.
         if result.is_ok() && inner.encoded.lock().unwrap().frames == 0 {
+            if let Err(e) = std::fs::remove_file(&inner.config.path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %inner.config.path.display(),
+                        error = %e,
+                        "couldn't remove a recording with no video frames"
+                    );
+                }
+            }
             return Err(Error::Pipeline("no video frames reached the muxer".into()));
         }
         if let (Ok(()), Some(l), "mp4") = (
@@ -1338,6 +1348,7 @@ mod tests {
                     result.is_err(),
                     "reported a saved file without video frames"
                 );
+                assert!(!path.exists(), "left a file without video frames");
             }
             if path.exists() {
                 std::fs::remove_file(&path).unwrap();
