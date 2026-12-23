@@ -570,6 +570,7 @@ impl Controller {
                         buffers: self.opts.preview_buffers,
                         fallbacks: Vec::new(),
                         raw: false,
+                        raw_required: false,
                     },
                     Purpose::Still => {
                         let base = lens.still.or(lens.preview);
@@ -591,6 +592,9 @@ impl Controller {
                             // zoomed still is developed from its raw frame.
                             raw: (self.opts.raw_merge && self.capture.burst().is_some())
                                 || (lens.zoom_still_quad_bayer && size == lens.zoom_still),
+                            // Without its raw frame a quad-Bayer mode
+                            // gives a gray picture: the plain still then.
+                            raw_required: lens.zoom_still_quad_bayer && size == lens.zoom_still,
                         }
                     }
                 };
@@ -2322,6 +2326,7 @@ preview = [2016, 1512]
         assert_eq!(stream.purpose, Purpose::Still);
         assert_eq!(stream.size, Some(Size::new(8160, 6144)));
         assert!(stream.raw, "a quad-Bayer still is developed from raw");
+        assert!(stream.raw_required, "and is no use without it");
         assert_eq!(
             stream.fallbacks,
             vec![Size::new(4080, 3072), Size::new(2016, 1136)]
